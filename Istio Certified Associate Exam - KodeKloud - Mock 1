@@ -1,0 +1,1042 @@
+Q. 1
+
+Task: Using the Istio Operator, please create a file named istio_operator.yaml located in the /root directory to customize the installation of Istio. The configuration should incorporate the following specifications:
+Enable the Default Egress Gateway.
+Disable the Default Ingress Gateways and introduce a new Ingress Gateway named kode-kloud-gateway within the default namespace.
+Update the pilot component by setting the CPU limit to 100m and the Memory limit to 128Mi.
+Please note that this task requires only the creation of the specified file; do not proceed with the installation of Istio.
+
+-----
+Q. 2
+
+Task: Enforce mTLS across all namespaces within the Istio Service Mesh.
+-----
+Q. 3
+
+Task: Configure automatic sidecar injection within the books namespace. 
+-----
+Q. 4
+
+Task: Allow more permissive traffic in the default namespace to port 80 for workloads labeled with run: test. These specific workloads will accept plaintext communication on port 80 exclusively. All other traffic should enforce strict mTLS. 
+-----
+Q. 5
+
+Task: Allow more permissive traffic in the default namespace to port 80 for workloads labeled with run: test. These specific workloads will accept plaintext communication on port 80 exclusively. All other traffic should enforce strict mTLS. 
+
+Solution:
+Execute the following commands to complete the lab scenario:
+Retrieve the namespaces and display their labels:
+  kubectl get ns echo --show-labels
+Apply the deployment configuration from the specified YAML file:
+  kubectl apply -f echo_deployment.yaml
+Expose the deployment in the "echo" namespace, mapping port 80 to the target port 80:
+  kubectl expose deployment -n echo echo --port=80 --target-port=80
+Patch the deployment to disable Istio sidecar injection:
+  kubectl patch deployment echo -n echo -p '{"spec":{"template":{"metadata":{"labels":{"sidecar.istio.io/inject":"false"}}}}}'
+List the pods in the "echo" namespace:
+  kubectl get pods -n echo
+
+
+-----
+Q. 6
+
+Task: Manually inject the Sidecar Proxy into the helloworld application located in /root/helloworld.yaml. Subsequently, deploy this application in the hello namespace. 
+
+-----
+Q. 7
+
+Task: Deploy the httpbin application in the api namespace using the configuration file located at /root/httpbin.yaml.
+Furthermore, expose the httpbin application to the public, ensuring that the URL http://app.domain.com resolves to the deployed workload.
+Please use the gateway name app-gateway and deploy it in the istio-system namespace.
+
+Solution
+Enable Istio injection for the api namespace by executing the following command:
+
+
+kubectl label namespace api istio-injection=enabled
+Apply the httpbin.yaml configuration within the api namespace using the command:
+
+
+kubectl apply -f httpbin.yaml -n api
+Create the app_gateway.yaml file with the following content:
+
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: app-gateway
+  namespace: istio-system
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+  - port:
+      number: 80
+      name: http
+      protocol: HTTP
+    hosts:
+    - "app.domain.com"
+Apply the app_gateway.yaml configuration by running:
+
+
+kubectl apply -f app_gateway.yaml
+Create the httpbin_vs.yaml file to include the following specifications:
+
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: httpbin-vs
+  namespace: api
+spec:
+  hosts:
+  - httpbin
+  - "app.domain.com"
+  gateways:
+  - istio-system/app-gateway
+  http:
+  - match:
+    - uri:
+        prefix: /
+    route:
+    - destination:
+        host: httpbin.api.svc.cluster.local
+        port:
+          number: 8000
+Apply the httpbin_vs.yaml configuration by executing:
+
+kubectl apply -f httpbin_vs.yaml
+
+-----
+Q. 8
+
+Task: Configure the app-gateway to route traffic to the helloworld workload. Ensure that clients accessing app.domain.com/hello are presented with the Hello World application. The configuration should be applied in the hello namespace.
+Note:
+This task assumes that Tasks 6 and 7 have been completed successfully.
+The helloworld application has been deployed in the hello namespace with Istio sidecar injection enabled (Task 6).
+The Istio Gateway (app-gateway) has been created in the istio-system namespace and configured to accept requests for app.domain.com (Task 7).
+
+Solution
+Create hellons_vs.yaml file with the following content:
+
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: hello-vs
+  namespace: hello
+spec:
+  hosts:
+  - helloworld
+  - "app.domain.com"
+  gateways:
+  - istio-system/app-gateway
+  http:
+  - match:
+    - uri:
+        prefix: /hello
+    route:
+    - destination:
+        host: helloworld.hello.svc.cluster.local
+        port:
+          number: 5000
+Apply the hellons_vs.yaml configuration by running:
+  kubectl apply -f hellons_vs.yaml
+
+-----
+Q. 9
+
+Task: Configure the Hello World App with a load balancing of round robin. The workload is already deployed in the hello namespace. 
+-----
+Q. 10
+
+Another instance of the Hello World application has been deployed in the welcome namespace. Two versions of the application are available: v1 and v2. Your task is to configure a traffic split of 30-70, directing 30% of the traffic to v2 and 70% to v1.
+Attach the routing to the existing app-gateway (created earlier in the istio-system namespace) and expose this instance under the path app.domain.com/welcome, so that it does not conflict with the other routes already bound to that gateway. You can validate the split with:
+curl -H "Host: app.domain.com" http://localhost:<nodeport>/welcome
+Ensure that all resources you create are confined within the welcome namespace.
+.
+Solution:
+
+Create a VirtualService that binds to the existing app-gateway, matches the /welcome prefix, rewrites it to /hello (the Hello World app only serves /hello), and splits traffic 70/30:
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: hello-vs
+  namespace: welcome
+spec:
+  hosts:
+  - "app.domain.com"
+  gateways:
+  - istio-system/app-gateway
+  http:
+  - match:
+    - uri:
+        prefix: /welcome
+    rewrite:
+      uri: /hello
+    route:
+    - destination:
+        host: helloworld.welcome.svc.cluster.local
+        port:
+          number: 5000
+        subset: v1
+      weight: 70
+    - destination:
+        host: helloworld.welcome.svc.cluster.local
+        port:
+          number: 5000
+        subset: v2
+      weight: 30
+Apply the VirtualService configuration by running:
+kubectl apply -f hello_vs.yaml
+Create the DestinationRule file with the following content:
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: hello-dr
+  namespace: welcome
+spec:
+  host: helloworld
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2
+Apply the DestinationRule configuration by running:
+kubectl apply -f hello_dr.yaml
+Verify the routing works through the gateway (run a few times to observe the 70/30 split):
+curl -H "Host: app.domain.com" http://localhost:<nodeport>/welcome
+
+
+-----
+Q. 11
+
+A new instance of the Hello World application has been deployed in the end-user namespace, comprising two versions: v1 and v2.
+
+Your task is to configure header-based routing with the following criteria:
+Requests that include the HTTP header end-user: kodekloud should be routed to the subset v1.
+
+All other requests should be routed to the subset v2.
+You are required to utilize the host end-user.domain.com and establish a dedicated Gateway named end-user-gateway within the end-user namespace.
+.
+Solution:
+Create a dedicated gateway:
+#end_user_gateway.yaml
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: end-user-gateway
+  namespace: end-user
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+  - port:
+      number: 80
+      name: http
+      protocol: HTTP
+    hosts:
+    - "end-user.domain.com"
+Apply:
+kubectl apply -f end_user_gateway.yaml
+Create the VirtualService
+# end_user_vs.yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: hello-vs
+  namespace: end-user
+spec:
+  hosts:
+  - helloworld
+  - "end-user.domain.com"
+  gateways:
+  - end-user/end-user-gateway
+  http:
+  - match:
+    - headers:
+        end-user:
+          exact: kodekloud
+    route:
+    - destination:
+        host: helloworld.end-user.svc.cluster.local
+        port:
+          number: 5000
+        subset: v1
+  - route:
+    - destination:
+        host: helloworld.end-user.svc.cluster.local
+        port:
+          number: 5000
+        subset: v2
+Apply:
+kubectl apply -f end_user_vs.yaml
+Create a Destination Role :
+#end_user_dr.yaml
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: helloworld-dr
+  namespace: end-user
+spec:
+  host: helloworld.end-user.svc.cluster.local
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2
+Apply:
+kubectl apply -f end_user_dr.yaml
+Test using dedicated Host header
+Terminal 1 :
+kubectl port-forward svc/istio-ingressgateway -n istio-system 8086:80
+Terminal 2 :
+root@controlplane ~ ✦ ➜  for i in {1..20}; do curl -s -H "Host: end-user.domain.com" -H "end-user: kodekloud" http://localhost:8086/hello; done | sort | uniq -c
+     20 Hello version: v1, instance: helloworld-v1-7459d7b54b-zvdzv
+
+root@controlplane ~ ✦ ➜  for i in {1..20}; do curl -s -H "Host: end-user.domain.com" http://localhost:8086/hello; done | sort | uniq -c
+     20 Hello version: v2, instance: helloworld-v2-654d97458-7dtf6
+You should observe that traffic with the specified header is routed to v1, while all other traffic without the header is routed to v2.
+
+-----
+Q. 12
+Task: 
+Assume that the Istio Service Mesh is configured with an outbound traffic policy of REGISTRY_ONLY for HTTP/HTTPS. Your task is to enable routing for the domain edition.cnn.com. Please create the necessary resources in the cnn namespace. 
+
+
+Solution:
+Solution
+Create the Service entry
+vim service_entry.yaml
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: cnn-egress
+  namespace: cnn
+spec:
+  hosts:
+  - edition.cnn.com
+  ports:
+  - number: 80
+    name: http
+    protocol: HTTP
+  - number: 443
+    name: https
+    protocol: HTTPS
+  resolution: DNS
+After saving the changes to service_entry.yaml, apply the configuration by executing the following command:
+kubectl apply -f service_entry.yaml
+To test your solution
+Run a test pod in cnn namespace
+kubectl run test-cnn --image=radial/busyboxplus:curl -n cnn -- sleep 3600
+
+pod/test-cnn-10 created
+Login to the Pod and execute the below command
+kubectl exec -it test-cnn -n cnn -- sh
+curl -IL http://edition.cnn.com
+it will give you HTTP/1.1 200 OK as the example below :
+[ root@test-cnn:/ ]$ curl -IL http://edition.cnn.com
+HTTP/1.1 301 Moved Permanently
+content-length: 0
+retry-after: 0
+cache-control: max-age=300, public
+location: https://edition.cnn.com/
+accept-ranges: bytes
+date: Thu, 22 May 2025 11:51:16 GMT
+via: 1.1 varnish
+set-cookie: SecGpc=0; Domain=.cnn.com; Path=/; SameSite=Lax
+set-cookie: countryCode=US; Domain=.cnn.com; Path=/; SameSite=Lax
+set-cookie: stateCode=IA; Domain=.cnn.com; Path=/; SameSite=Lax
+set-cookie: geoData=council bluffs|IA|51503|US|NA|-500|broadband|41.260|-95.820|652; Domain=.cnn.com; Path=/; SameSite=Lax
+x-served-by: cache-chi-klot8100082-CHI
+x-cache: HIT
+x-cache-hits: 0
+x-timer: S1747914676.003922,VS0,VE1
+vary: Origin
+alt-svc: h3=":443";ma=86400,h3-29=":443";ma=86400,h3-27=":443";ma=86400
+x-envoy-upstream-service-time: 25
+server: envoy
+
+HTTP/1.1 200 OK
+Connection: keep-alive
+Content-Length: 3273653
+-----
+Q. 13
+Task: In the preconfigured cnn namespace, please configure an Istio Egress Gateway, named cnn-istio-egress, to route all outbound HTTP and HTTPS traffic to the external domain edition.cnn.com. Please utilize name cnn-istio-egress for your gateway.
+Please confirm that all traffic exits the mesh via the egress gateway, rather than directly from the application pods.
+
+Solution:
+Create cnn_egress_gateway.yaml using Vim and ensure that the following configuration is present:
+  apiVersion: networking.istio.io/v1
+   kind: Gateway
+   metadata:
+     name: cnn-istio-egress
+     namespace: cnn
+   spec:
+     selector:
+       istio: egressgateway
+     servers:
+     - port:
+         number: 80
+         name: http
+         protocol: HTTP
+       hosts:
+       - edition.cnn.com
+     - port:
+         number: 443
+         name: https
+         protocol: TLS
+       hosts:
+       - edition.cnn.com
+       tls:
+         mode: PASSTHROUGH
+Create cnn_dr.yaml with vim and confirm that the following DestinationRule configuration is present:
+  apiVersion: networking.istio.io/v1
+   kind: DestinationRule
+   metadata:
+     name: egressgateway-for-cnn
+     namespace: cnn
+   spec:
+     host: istio-egressgateway.istio-system.svc.cluster.local
+     subsets:
+       - name: cnn
+Create cnn_vs.yaml using Vim and verify that the configuration for the VirtualService is as follows:
+  apiVersion: networking.istio.io/v1
+   kind: VirtualService
+   metadata:
+     name: cnn-egress-vs
+     namespace: cnn
+   spec:
+     hosts:
+     - edition.cnn.com
+     gateways:
+     - cnn-istio-egress
+     - mesh
+     http:
+     - match:
+       - gateways:
+         - mesh
+         port: 80
+       route:
+       - destination:
+           host: istio-egressgateway.istio-system.svc.cluster.local
+           subset: cnn
+           port:
+             number: 80
+         weight: 100
+     - match:
+       - gateways:
+         - cnn-istio-egress
+         port: 80
+       route:
+       - destination:
+           host: edition.cnn.com
+           port:
+             number: 80
+         weight: 100
+Apply the configurations by executing the following commands:
+  kubectl apply -f cnn_egress_gateway.yaml
+   kubectl apply -f cnn_dr.yaml
+   kubectl apply -f cnn_vs.yaml
+Verify the configuration by running the following command to test the connection:
+  kubectl run test --rm -i --tty --image=alpine/curl --restart=Never --command -- curl -IL http://edition.cnn.com
+Expected output :
+root@controlplane ~ ✦3  kubectl run test --rm -i --tty --image=alpine/curl --restart=Never --command -- curl -IL http://edition.cnn.com
+HTTP/1.1 301 Moved Permanently
+Connection: close
+Content-Length: 0
+Retry-After: 0
+cache-control: max-age=300, public
+location: https://edition.cnn.com/
+Accept-Ranges: bytes
+Date: Thu, 22 May 2025 14:29:01 GMT
+Via: 1.1 varnish
+set-cookie: SecGpc=0; Domain=.cnn.com; Path=/; SameSite=Lax
+set-cookie: countryCode=US; Domain=.cnn.com; Path=/; SameSite=Lax
+set-cookie: stateCode=IA; Domain=.cnn.com; Path=/; SameSite=Lax
+set-cookie: geoData=council bluffs|IA|51503|US|NA|-500|broadband|41.260|-95.820|652; Domain=.cnn.com; Path=/; SameSite=Lax
+X-Served-By: cache-chi-klot8100103-CHI
+X-Cache: HIT
+X-Cache-Hits: 0
+X-Timer: S1747924141.049222,VS0,VE1
+Vary: Origin
+alt-svc: h3=":443";ma=86400,h3-29=":443";ma=86400,h3-27=":443";ma=86400
+
+HTTP/2 200 
+content-security-policy: default-src 'self' blob: https://*.cnn.com:* http://*.cnn.com:* *.cnn.io:* *.cnn.net:* *.turner.com:* *.turner.io:* *.ugdturner.com:* courageousstudio.com *.vgtf.net:*; script-src 'unsafe-eval' 'unsafe-inline' 'self' *; style-src 'unsafe-inline' 'self' blob: *; child-src 'self' blob: *; frame-src 'self' *; object-src 'self' *; img-src 'self' data: blob: *; media-src 'self' data: blob: *; font-src 'self' data: *; connect-src 'self' data: *; frame-ancestors 'self' https://*.cnn.com:* http://*.cnn.com https://*.cnn.io:* http://*.cnn.io:* *.turner.com:* courageousstudio.com;
+Finally, monitor the logs of the egress gateway by using the following command:
+  kubectl logs -f -n istio-system istio-egress-******
+you will see similar logs
+...
+[2025-05-22T12:34:21.157Z] "HEAD / HTTP/2" 301 - via_upstream - "-" 0 0 26 25 "10.50.0.30" "curl/7.35.0" "9208b310-ff85-93cc-8c28-0279c65ccd4b" "edition.cnn.com" "151.101.67.5:80" outbound|80||edition.cnn.com 10.50.0.6:54514 10.50.0.6:8080 10.50.0.30:58012 - -
+...
+
+
+-----
+Q. 14
+
+
+Task: In the nginx namespace, deploy the Nginx application using the manifest at /root/nginx_deployment.yaml, and ensure Istio sidecar injection is enabled. The application includes two versions (v1 and v2). Configure Istio traffic routing so that 100% of the traffic is routed to version v1. 
+
+Solution:
+To enable Istio injection for the nginx namespace, execute the following command:
+kubectl label namespace nginx istio-injection=enabled 
+Next, apply the nginx deployment configuration using the command below:
+kubectl apply -f nginx_deployment.yaml -n nginx 
+Create the VirtualService configuration by editing the file nginx_vs.yaml with the following content:
+# vim nginx_vs.yaml  
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: nginx-vs
+  namespace: nginx
+spec:
+  hosts:
+  - nginx
+  http:
+  - match:
+    - uri:
+        prefix: /
+    route:
+    - destination:
+        host: nginx.nginx.svc.cluster.local
+        port:
+          number: 80
+        subset: v1
+      weight: 100
+After editing the file, save it and apply the VirtualService configuration with the following command:
+kubectl apply -f nginx_vs.yaml 
+Now, create the DestinationRule configuration by editing the file nginx_dr.yaml with the following content:
+# vim nginx_dr.yaml  
+apiVersion: networking.istio.io/v1
+kind: DestinationRule  
+metadata:  
+  name: nginx-ds  
+  namespace: nginx  
+spec:  
+  host: nginx  
+  subsets:  
+  - name: v1  
+    labels:  
+      version: v1  
+  - name: v2  
+    labels:  
+      version: v2 
+After editing the file, save it and apply the DestinationRule configuration using the command below:
+kubectl apply -f nginx_dr.yaml 
+
+-----
+Q. 15
+
+Task: In the mirroring namespace, an instance of the nginx application is deployed with two versions: v1 and v2. Configure traffic mirroring such that all traffic destined for pods labeled version: v1 is also mirrored to pods labeled version: v2. Ensure that both the primary and mirrored traffic remain within the mirroring namespace. 
+
+Solution
+Create a VirtualService to mirror traffic:
+# mirroring-vs.yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: nginx-vs
+  namespace: mirroring
+spec:
+  hosts:
+  - nginx
+  http:
+  - match:
+      - uri:
+          prefix: /
+    route:
+      - destination:
+          host: nginx.mirroring.svc.cluster.local
+          port:
+            number: 80
+          subset: v1
+        weight: 100
+    mirror:
+      host: nginx.mirroring.svc.cluster.local
+      subset: v2
+      port:
+        number: 80
+    mirrorPercentage:
+      value: 100.0
+Create a DestinationRule to map traffic to subsets:
+# mirroring-dr.yaml
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: nginx-dr
+  namespace: mirroring
+spec:
+  host: nginx
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2
+Apply the definition files to create the resources:
+kubectl apply -f mirroring-vs.yaml
+kubectl apply -f mirroring-dr.yaml
+To test your solution:
+Generate Traffic, Using a temporary pod to send a test request to the nginx service.
+kubectl run curl-test --image=radial/busyboxplus:curl -n mirroring -- sleep 60
+kubectl exec -n mirroring curl-test -- curl -s nginx
+Check Access Logs of v1 (Primary Target)
+kubectl logs -n mirroring -f $(kubectl get pod -n mirroring -l version=v1 -o jsonpath='{.items[0].metadata.name}') -c nginx
+Expected output :
+127.0.0.6 - - [22/May/2025:13:23:03 +0000] "GET / HTTP/1.1" 200 12140 "-" "curl/7.35.0" "-"
+Check Access Logs of v2 (Mirror Target)
+kubectl logs -n mirroring -f $(kubectl get pod -n mirroring -l version=v2 -o jsonpath='{.items[0].metadata.name}') -c nginx
+Expected output :
+127.0.0.6 - - [22/May/2025:13:23:03 +0000] "GET / HTTP/1.1" 200 12140 "-" "curl/7.35.0" "10.50.0.33"
+Note the "10.50.0.33" at the end: this indicates it is a mirrored request (not direct). The presence of X-Envoy-External-Address or similar fields like "10.50.0.34" also supports this.
+
+-----
+Q. 16
+
+Task: Another instance of the Echo App has been deployed in the echo-limited namespace. Additionally, the Fortio App is already deployed in the fortio namespace.
+Configure the rate limiting for the Echo App by establishing the following thresholds: set maximum connections to 1, HTTP 2.0 maximum requests per connection to 1, and maximum pending requests to 1. Ensure that the configuration can detect a maximum of 3 occurrences of 5xx errors within an interval of 5 seconds, leading to an ejection period of 5 minutes.
+
+Solution:
+To complete the task, follow these instructions carefully:
+Create the DestinationRule by creating a YAML file named echo_dr.yaml with the following contents:
+  apiVersion: networking.istio.io/v1
+   kind: DestinationRule
+   metadata:
+     name: echo-ds
+     namespace: echo-limited
+   spec:
+     host: echo
+     trafficPolicy:
+       connectionPool:
+         tcp:
+           maxConnections: 1
+         http:
+           http1MaxPendingRequests: 1
+           maxRequestsPerConnection: 1
+       outlierDetection:
+         consecutive5xxErrors: 3
+         interval: 5s
+         baseEjectionTime: 5m
+Create the VirtualService by creating a YAML file named echo_vs.yaml with the following contents:
+  apiVersion: networking.istio.io/v1
+   kind: VirtualService
+   metadata:
+     name: echo-vs
+     namespace: echo-limited
+   spec:
+     hosts:
+     - echo
+     http:
+     - match:
+         - uri:
+             prefix: /
+       route:
+         - destination:
+             host: echo.echo-limited.svc.cluster.local
+             port:
+               number: 80
+Apply the configurations using the following commands:
+  kubectl apply -f echo_vs.yaml
+   kubectl apply -f echo_dr.yaml
+To test your configurations, execute the Fortio load testing, run the following command:
+  kubectl exec -n fortio fortio-deploy-**** -c fortio -- /usr/bin/fortio load -c 10 -qps 0 -n 40 -loglevel Warning http://echo.echo-limited.svc.cluster.local
+Please ensure that you replace fortio-deploy-**** with the actual Fortio deployment pod name.
+
+
+
+
+-----
+Q. 17
+
+Task: A new instance of the Hello World App has been deployed in namespace hello-delay.
+Your objective is to implement a 5-second delay on all HTTP requests directed to this instance.
+
+Solution:
+Deploy the Hello World App in the hello-delay namespace.
+Create the new VirtualService configuration in a file named hello-delay-vs.yaml:
+  apiVersion: networking.istio.io/v1
+   kind: VirtualService
+   metadata:
+     name: hello-vs
+     namespace: hello-delay
+   spec:
+     hosts:
+       - helloworld
+     http:
+       - fault:
+           delay:
+             percentage:
+               value: 100.0
+             fixedDelay: 5s
+         route:
+           - destination:
+               host: helloworld.hello-delay.svc.cluster.local
+               port:
+                 number: 5000
+Apply the VirtualService configuration:
+  kubectl apply -f hello-delay-vs.yaml
+To validate your answer :
+Run a temp pod using :
+kubectl run temp-shell -n hello-delay --rm -it --image=busybox --restart=Never -- sh
+Once in the pod, Ru command:
+wget -S -O - http://helloworld:5000/hello
+You should notice 5 seconds delay before response.
+root@controlplane ~ ➜  kubectl run temp-shell -n hello-delay --rm -it --image=busybox --restart=Never -- sh
+If you don't see a command prompt, try pressing enter.
+/ # wget -S -O - http://helloworld:5000/hello
+Connecting to helloworld:5000 (10.103.237.29:5000)
+
+  HTTP/1.1 200 OK
+  server: envoy
+  date: Thu, 22 May 2025 15:15:13 GMT
+  content-type: text/html; charset=utf-8
+  content-length: 60
+  x-envoy-upstream-service-time: 124
+  connection: close
+
+writing to stdout
+Hello version: v1, instance: helloworld-v1-7459d7b54b-nqhrr
+-                    100% |**************************************************|    60  0:00:00 ETA
+written to stdout
+
+
+-----
+Q. 18
+
+An instance of the Hello World App is deployed in the namespace hello-abort.
+Your task is to configure the application in a way that results in all requests being aborted immediately with a 500 HTTP error code.
+
+Solution:
+Create the virtual service with the following configuration:
+# hello-abort-vs.yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: hello-vs
+  namespace: hello-abort
+spec:
+  hosts:
+    - helloworld
+  http:
+    - fault:
+        abort:
+          percentage:
+            value: 100.0
+          httpStatus: 500
+      route:
+        - destination:
+            host: helloworld.hello-abort.svc.cluster.local
+            port:
+              number: 5000
+Apply the virtual service configuration using this command:
+kubectl apply -f hello-abort-vs.yaml
+Finally, execute the following command to test the deployment:
+Run a Pod
+kubectl run test-curl -n hello-abort --rm -i --tty --image=radial/busyboxplus:curl
+once in : Run command
+curl -I http://helloworld:5000/hello
+expected output : HTTP/1.1 500 Internal Server Error
+root@controlplane ~ ➜  kubectl run test-curl -n hello-abort --rm -i --tty --image=radial/busyboxplus:curl
+If you don't see a command prompt, try pressing enter.
+[ root@test-curl:/ ]$ curl -I http://helloworld:5000/hello
+HTTP/1.1 500 Internal Server Error
+content-length: 18
+content-type: text/plain
+date: Thu, 22 May 2025 15:24:25 GMT
+server: envoy
+This means:
+Requests are intercepted by the Istio sidecar.
+The VirtualService fault injection is applying as expected.
+The abort rule (500 error with 100% probability) is functioning correctly.
+
+
+-----
+Q. 19
+
+Task: A new instance of the HTTP Bin App is deployed in the namespace httpbin-timeout.
+Configure a timeout of 3 seconds for the application workload. Ensure that any HTTP request exceeding 3 seconds results in a timeout response instead of hanging.
+To test this behavior, you may utilize the /delay/<seconds> endpoint.
+
+Solution:
+Create a VirtualService by using the configuration below in a file named httpbin_vservice.yaml:
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: httpbin-vs
+  namespace: httpbin-timeout
+spec:
+  hosts:
+    - httpbin
+  http:
+    - timeout: 3s
+      route:
+        - destination:
+            host: httpbin.httpbin-timeout.svc.cluster.local
+            port:
+              number: 8000
+Once you have saved the VirtualService configuration, apply it with the command below:
+kubectl apply -f httpbin_vservice.yaml
+Finally, test the deployment by executing the following command:
+5 seconds: should timeout
+kubectl run curl-test -n httpbin-timeout --rm -it --image=radial/busyboxplus:curl -- curl -v http://httpbin:8000/delay/5
+root@controlplane ~ ➜  kubectl run curl-test -n httpbin-timeout --rm -it --image=radial/busyboxplus:curl -- curl -v http://httpbin:8000/delay/5
+If you don't see a command prompt, try pressing enter.
+< HTTP/1.1 504 Gateway Timeout
+< content-length: 24
+< content-type: text/plain
+< date: Thu, 22 May 2025 15:34:14 GMT
+< server: envoy
+< 
+upstream request timeoutSession ended, resume using 'kubectl attach curl-test -c curl-test -i -t' command when the pod is running
+pod "curl-test" deleted
+2 seconds: should pass through
+root@controlplane ~ ➜  kubectl run curl-test -n httpbin-timeout --rm -it --image=radial/busyboxplus:curl -- curl -v http://httpbin:8000/delay/2
+If you don't see a command prompt, try pressing enter.
+< HTTP/1.1 200 OK
+< access-control-allow-credentials: true
+< access-control-allow-origin: *
+< content-type: application/json; charset=utf-8
+< server-timing: initial_delay;dur=2000.00;desc="initial delay"
+< date: Thu, 22 May 2025 15:34:36 GMT
+< content-length: 943
+< x-envoy-upstream-service-time: 2012
+< server: envoy
+< 
+{
+
+
+-----
+Q. 20
+
+Task: A new instance of the httpbin app is deployed in the httpbin-retry namespace.
+Moreover, set up an Istio VirtualService for this application to achieve the following requirements:
+Establish a retry policy specifically for HTTP 5xx errors.
+Allow a maximum of 2 retry attempts.
+Set a per-try timeout of 1 second for each attempt.
+For testing purposes, you may use the /status/<code> endpoint.
+
+
+Solution:
+Create the VirtualService with timeout and retry settings using the configuration below:
+  # httpbin_retryvs.yaml
+   apiVersion: networking.istio.io/v1
+   kind: VirtualService
+   metadata:
+     name: httpbin-vs
+     namespace: httpbin-retry
+   spec:
+     hosts:
+       - httpbin
+     http:
+       - retries:
+           attempts: 2
+           perTryTimeout: 1s
+           retryOn: 5xx
+         route:
+           - destination:
+               host: httpbin.httpbin-retry.svc.cluster.local
+               port:
+                 number: 8000
+Apply the VirtualService configuration with the command:
+  kubectl apply -f httpbin_retryvs.yaml
+Test the setup by executing the command below:
+kubectl run curl-retry -n httpbin-retry --rm -it --image=radial/busyboxplus:curl
+once in the pod :
+curl -v http://httpbin:8000/status/500
+Expected output :
+[ root@curl-retry:/ ]$ curl -v http://httpbin:8000/status/500
+> GET /status/500 HTTP/1.1
+> User-Agent: curl/7.35.0
+> Host: httpbin:8000
+> Accept: */*
+> 
+< HTTP/1.1 500 Internal Server Error
+< access-control-allow-credentials: true
+< access-control-allow-origin: *
+< content-type: text/plain; charset=utf-8
+< date: Thu, 22 May 2025 15:42:07 GMT
+< content-length: 0
+< x-envoy-upstream-service-time: 61
+< server: envoy
+<
+In another terminal
+kubectl logs -n httpbin-retry httpbin-*** -c istio-proxy | grep 'HTTP/1.1" 500'
+Note: Make sure to replace httpbin-*** with actual pod name
+Expected output :
+root@controlplane ~ ✖ kubectl logs -n httpbin-retry httpbin-787cdcc9df-4b2vw -c istio-proxy | grep 'HTTP/1.1" 500'
+[2025-05-22T15:40:44.263Z] "GET /status/500 HTTP/1.1" 500 - via_upstream - "-" 0 0 2 0 "-" "curl/7.35.0" "88fdd67f-0378-9998-b8fa-f1f3bdd04d60" "httpbin:8000" "10.50.0.21:8080" inbound|8080|| 127.0.0.6:53217 10.50.0.21:8080 10.50.0.33:42182 outbound_.8000_._.httpbin.httpbin-retry.svc.cluster.local default
+[2025-05-22T15:40:44.286Z] "GET /status/500 HTTP/1.1" 500 - via_upstream - "-" 0 0 1 0 "-" "curl/7.35.0" "88fdd67f-0378-9998-b8fa-f1f3bdd04d60" "httpbin:8000" "10.50.0.21:8080" inbound|8080|| 127.0.0.6:53217 10.50.0.21:8080 10.50.0.33:42182 outbound_.8000_._.httpbin.httpbin-retry.svc.cluster.local default
+[2025-05-22T15:40:44.297Z] "GET /status/500 HTTP/1.1" 500 - via_upstream - "-" 0 0 0 0 "-" "curl/7.35.0" "88fdd67f-0378-9998-b8fa-f1f3bdd04d60" "httpbin:8000" "10.50.0.21:8080" inbound|8080|| 127.0.0.6:53217 10.50.0.21:8080 10.50.0.33:42182 outbound_.8000_._.httpbin.httpbin-retry.svc.cluster.local default
+[2025-05-22T15
+You should see the same request repeated 3 times (1 original + 2 retries) if the retries are working properly.
+
+
+-----
+Q. 21
+
+Task: A new instance of the httpbin app has been deployed in the http-api namespace.
+Your task is to apply an Istio AuthorizationPolicy that denies all traffic within that namespace. The policy should be named deny-all.
+
+
+Solution:
+Create the Authorization Policy by saving the following configuration in deny_all.yaml:
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: deny-all
+  namespace: http-api
+spec: {}
+Finally, apply the Authorization Policy with the command:
+kubectl apply -f deny_all.yaml
+To confirm
+Run a Pod in default namespace
+kubectl run curl-test --rm -i --tty --image=radial/busyboxplus:curl -n default
+Once inside the pod , Run command :
+curl -s -o /dev/null -w "%{http_code}\n" http://httpbin.http-api.svc.cluster
+.local:8000/get
+Example :
+root@controlplane ~ ➜  kubectl run curl-test --rm -i --tty --image=radial/busyboxplus:curl -n default
+If you don't see a command prompt, try pressing enter.
+[ root@curl-test:/ ]$ curl -s -o /dev/null -w "%{http_code}\n" http://httpbin.http-api.svc.cluster
+.local:8080/get
+000
+Expected output: 403 or 000
+Which indicates access is denied or failed due to policy.
+
+-----
+Q. 22
+
+Task: Configure an Istio AuthorizationPolicy named allow-httpbin-policy that only allows requests to the /ip and /headers endpoints of the HTTP Bin workload in the namespace http-api. 
+
+Solution:
+Apply the AuthorizationPolicy using the configuration below:
+# allow_httpbin_policy.yaml
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-httpbin-policy
+  namespace: http-api
+spec:
+  action: ALLOW
+  rules:
+    - to:
+        - operation:
+            paths: ["/ip", "/headers"]
+Execute the following commands to apply the service and the authorization policy:
+kubectl apply -f allow_httpbin_policy.yaml
+Finally, test access by running the following curl commands:
+root@controlplane ~ ➜  kubectl run curl-test --rm -i -t --image=radial/busyboxplus:curl -n http-
+api
+If you don't see a command prompt, try pressing enter.
+[ root@curl-test-7:/ ]$ curl -s -o /dev/null -w "%{http_code}\n" http://httpbin:8080/ip
+200
+[ root@curl-test-7:/ ]$ curl -s -o /dev/null -w "%{http_code}\n" http://httpbin:8080/headers
+200
+[ root@curl-test-7:/ ]$ curl -s -o /dev/null -w "%{http_code}\n" http://httpbin:8080/anythingelse
+403
+[ root@curl-test-7:/ ]$ exit
+
+
+-----
+Q. 23
+
+Task: Enforce mTLS STRICT on the 
+books-mtls
+ namespace.
+Solution:
+PeerAuthentication:
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: books-mtls
+spec:
+  mtls:
+    mode: STRICT
+-----
+Q. 24
+
+Task: An external instance of the Nginx web server is running on the host machine controlplane. An internal Nginx workload is also deployed in the namespace external-nginx.
+Determine the IP address of the controlplane host by running:
+ip a | grep inet | grep -i weave
+Register the external Nginx server with Istio in the external-nginx namespace and configure it so that mesh workloads can reach it at: http://nginx.external.com
+Then, integrate the internal Nginx workload so that both internal and external Nginx workloads are reachable at nginx.external.com.
+
+Solution:
+Get Controlplane IP
+ip a | grep inet | grep weave
+Follow these steps to configure the NGINX workload and service entry in your environment:
+Create a WorkloadEntry resource to define the NGINX workload. Use the following configuration in a file named nginx_workload_entry.yaml:
+apiVersion: networking.istio.io/v1
+kind: WorkloadEntry
+metadata:
+ name: nginx-we
+ namespace: external-nginx
+spec:
+ address: 10.50.0.1  # Replace this with the Controlplane IP    
+ labels:
+   app: nginx
+Create a ServiceEntry resource to define the service for NGINX. Use the following configuration in a file named nginx_service_entry.yaml:
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+ name: nginx-se
+ namespace: external-nginx
+spec:
+ hosts:
+   - nginx.external.com  
+ ports:
+   - number: 80
+     name: http
+     protocol: HTTP
+ resolution: STATIC
+ workloadSelector:
+   labels:
+     app: nginx
+Apply the WorkloadEntry and ServiceEntry configuration by executing the following command:
+ kubectl apply -f nginx_workload_entry.yaml
+  kubectl apply -f nginx_service_entry.yaml
+Label the internal Nginx pod with the key-value pair app=nginx using the following command:
+kubectl label pod nginx -n external-nginx app=nginx
+To validate your solution, execute the following steps to differentiate between the internal and external workloads. Start by updating the internal workload's default page with the command:
+kubectl exec -n external-nginx -ti nginx -- /bin/bash -c 'cd /usr/share/nginx/html && echo "This is an Nginx Pod" > index.html'
+Verify the configuration by executing a curl command against the NGINX service. Use the following command:
+kubectl run curl-test --rm -i -t --image=radial/busyboxplus:curl -n welcome
+The expected output should resemble the following:
+root@controlplane ~ ➜   kubectl run curl-test --rm -i -t --image=radial/busyboxplus:curl -n welcome
+If you don't see a command prompt, try pressing enter.
+[ root@curl-test:/ ]$ curl http://nginx.external.com
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+<style>
+    body {
+        width: 35em;
+        margin: 0 auto;
+        font-family: Tahoma, Verdana, Arial, sans-serif;
+    }
+</style>
+</head>
+<body>
+<h1>Welcome to nginx!</h1>
+<p>If you see this page, the nginx web server is successfully installed and
+working. Further configuration is required.</p>
+
+<p>For online documentation and support please refer to
+<a href="http://nginx.org/">nginx.org</a>.<br/>
+Commercial support is available at
+<a href="http://nginx.com/">nginx.com</a>.</p>
+
+<p><em>Thank you for using nginx.</em></p>
+</body>
+</html>
+
+[ root@curl-test:/ ]$ curl http://nginx.external.com
+This is an Nginx Pod
+This output indicates that traffic is being routed to both the internal and external Nginx workloads randomly.
+
+
