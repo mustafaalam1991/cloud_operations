@@ -1,0 +1,1235 @@
+# Rook-Ceph Handbook: Deploying and Operating Ceph on Kubernetes
+
+> **Scope note:** This handbook targets Rook **v1.14–v1.15** and Ceph **Reef/Squid (18.x/19.x)** on Kubernetes **1.28–1.31**, running on dedicated nodes with raw local block devices. Version-specific behavior is called out inline with **[VERSION NOTE]**. Destructive commands are flagged with **[DANGEROUS]**.
+
+## Table of Contents
+1. [Introduction](#1-introduction)
+2. [Core Ceph Concepts](#2-core-ceph-concepts)
+3. [Prerequisites and Planning](#3-prerequisites-and-planning)
+4. [Installation](#4-installation)
+5. [Storage Provisioning](#5-storage-provisioning)
+6. [Kubernetes Integration](#6-kubernetes-integration)
+7. [Operations and Administration](#7-operations-and-administration)
+8. [Monitoring and Observability](#8-monitoring-and-observability)
+9. [Troubleshooting](#9-troubleshooting)
+10. [Performance Tuning](#10-performance-tuning)
+11. [Security](#11-security)
+12. [Backup, Recovery, and Disaster Recovery](#12-backup-recovery-and-disaster-recovery)
+13. [Upgrades and Lifecycle Management](#13-upgrades-and-lifecycle-management)
+14. [Production Runbooks](#14-production-runbooks)
+15. [Best Practices and Anti-Patterns](#15-best-practices-and-anti-patterns)
+16. [Reference Material](#16-reference-material)
+17. [Quick-Start Guide](#17-quick-start-guide-one-page)
+18. [Production-Readiness Checklist](#18-production-readiness-checklist)
+19. [Troubleshooting Cheat Sheet](#19-troubleshooting-cheat-sheet)
+20. [Top 20 Commands](#20-top-20-commands)
+
+---
+
+## 1. Introduction
+
+**Why this matters:** Understanding what Ceph and Rook actually do — and where the abstraction boundary sits — prevents two common failure modes: treating Ceph as a black box (leading to unsafe operations) and fighting Rook's reconciliation loop by editing things it manages directly.
+
+### What Ceph is and the problems it solves
+Ceph is a distributed storage system that provides block (RBD), file (CephFS), and object (RGW/S3) storage from a single unified cluster of commodity disks. It solves three problems simultaneously: it removes the single point of failure of a traditional SAN/NAS by distributing data (and its replicas or erasure-coded fragments) across many nodes; it scales capacity and throughput horizontally by adding OSD nodes rather than forklift-upgrading a monolithic array; and it self-heals — when a disk or node fails, Ceph automatically re-replicates the lost data elsewhere in the cluster without operator intervention (though operators must still monitor and eventually replace failed hardware).
+
+### What Rook is and how it integrates with Kubernetes
+Rook is a Kubernetes Operator that automates the deployment, configuration, and day-2 operations of Ceph *inside* Kubernetes. Rook does not reimplement Ceph — it runs real Ceph daemons as pods and drives them via the Kubernetes API using Custom Resource Definitions (CRDs) like `CephCluster`, `CephBlockPool`, `CephFilesystem`, and `CephObjectStore`. You declare desired state in YAML; the Rook operator reconciles the live cluster to match it, similar to how a Deployment controller reconciles ReplicaSets.
+
+### Rook-Ceph architecture
+
+```mermaid
+flowchart TB
+    subgraph K8s Control Plane
+        API[Kubernetes API Server]
+    end
+    subgraph rook-ceph namespace
+        OP[Rook Operator]
+        MON1[MON Pod]
+        MON2[MON Pod]
+        MON3[MON Pod]
+        MGR[MGR Pod]
+        MDS[MDS Pod - CephFS]
+        RGW[RGW Pod - Object]
+        TB[Toolbox Pod]
+        CSIC[CSI Controller Plugins]
+        CSIN[CSI Node Plugins - DaemonSet]
+    end
+    subgraph Storage Nodes
+        OSD1[OSD Pod - Disk 1]
+        OSD2[OSD Pod - Disk 2]
+        OSD3[OSD Pod - Disk N]
+    end
+    OP -->|watches CRDs| API
+    OP -->|creates/manages| MON1 & MON2 & MON3 & MGR & MDS & RGW & OSD1 & OSD2 & OSD3
+    CSIC -->|provisions| PV[PersistentVolumes]
+    CSIN -->|mounts| Pods[Application Pods]
+    MON1 & MON2 & MON3 -->|quorum| MGR
+```
+
+### Ceph components: MON, MGR, OSD, MDS, RGW, CSI, and toolbox
+- **MON (Monitor):** Maintains the cluster map (monmap, osdmap, pgmap, crushmap) and cluster quorum via Paxos. An odd number (typically 3 or 5) is required for quorum.
+- **MGR (Manager):** Runs alongside MONs, exposes metrics (Prometheus module), the dashboard, and orchestration modules. Not directly in the data path.
+- **OSD (Object Storage Daemon):** One per physical/logical disk. Stores actual data, handles replication, recovery, and rebalancing. This is where capacity and IOPS scale.
+- **MDS (Metadata Server):** Required only for CephFS. Manages the file-system namespace and metadata; data itself still goes through OSDs.
+- **RGW (RADOS Gateway):** S3/Swift-compatible object storage gateway, sits on top of RADOS pools like any other client.
+- **CSI (Container Storage Interface):** The `rook-ceph` CSI driver (RBD and CephFS plugins) provisions and attaches volumes to pods; it is separate from the Ceph daemons themselves.
+- **Toolbox:** A debug pod with the `ceph` CLI and admin keyring pre-mounted — the primary interface for manual cluster inspection and admin operations.
+
+### Rook operator responsibilities
+The operator watches CRDs, deploys and configures Ceph daemon pods, discovers and prepares raw devices for OSDs, manages MON quorum membership and failover, applies CRUSH map changes derived from `deviceFilter`/`nodes` topology, orchestrates upgrades when `image:` tags change, and reconciles drift (e.g., recreating a MON pod that a node lost). It does **not** manage application PVC data, back up cluster data, or make capacity-planning decisions for you.
+
+### When to use Rook-Ceph and when not to use it
+**Use it when:** you run on-prem/bare-metal Kubernetes and need a unified block/file/object storage layer without a separate SAN; you need to scale storage independently of compute; you have ≥3 nodes with dedicated disks and 10GbE+ networking.
+**Avoid it when:** you're on a managed cloud with a native CSI (EBS, PD, Azure Disk) already available — Ceph adds operational overhead cloud CSIs don't require; you have fewer than 3 nodes (no real failure-domain diversity); you lack dedicated storage hardware and would run OSDs on the same disks as the OS/other workloads under memory/CPU pressure; or your workload is a single-node/dev environment where the complexity isn't justified.
+
+---
+
+## 2. Core Ceph Concepts
+
+**Why this matters:** Ceph's behavior under failure, its capacity math, and its performance characteristics are all governed by these concepts. Skipping them leads to undersized clusters, silent data-loss risk, or PGs stuck in states nobody can interpret.
+
+### Pools, placement groups, CRUSH maps, failure domains, replication, and erasure coding
+- **Pool:** A logical partition of the cluster (e.g., one pool for RBD block volumes, one for CephFS metadata, one for RGW data). Each pool has its own replication/EC policy and PG count.
+- **Placement Group (PG):** A shard of a pool. Objects are hashed into PGs, and PGs are mapped to OSDs via CRUSH. PG count directly affects data distribution granularity and recovery parallelism — too few PGs causes uneven OSD utilization; too many wastes CPU/RAM on peering overhead.
+- **CRUSH map:** The algorithm (and its configuration tree of root → datacenter → rack → host → osd) that deterministically computes where each PG's replicas/shards should live, without a central lookup table.
+- **Failure domain:** The CRUSH bucket level Ceph guarantees replica separation across — usually `host`, sometimes `rack` or `zone` in larger deployments. Setting the wrong failure domain (e.g., `osd` instead of `host`) means losing one node can lose multiple replicas of the same object.
+- **Replication (replica pools):** Simple N-way copies (typically 3x). Higher write amplification tolerance, lower CPU cost, higher raw-to-usable overhead (3x means 33% usable).
+- **Erasure coding (EC pools):** Data split into K data chunks + M coding chunks (e.g., 4+2). Better usable-capacity ratio (e.g., 4+2 = 66% usable vs 33% for 3x replication) but higher CPU cost and higher rebuild I/O on failure; generally unsuitable for latency-sensitive RBD workloads, better suited to RGW/cold object data.
+
+**Comparison table — replication vs erasure coding**
+
+| Factor | 3x Replication | EC 4+2 |
+|---|---|---|
+| Usable capacity | 33% of raw | ~66% of raw |
+| Write latency | Lower | Higher |
+| CPU overhead | Low | Higher |
+| Rebuild I/O on failure | Lower | Higher (full-stripe reads) |
+| Best for | RBD (block), CephFS metadata | RGW object data, cold/archival |
+| Min hosts (failure domain=host) | 3 | K+M (6 for 4+2) |
+
+### CephFS, RBD, and RGW
+
+| Storage type | Access mode | Use case | K8s access mode |
+|---|---|---|---|
+| **RBD (block)** | Single-writer block device | Databases, general PVCs | RWO (ReadWriteOnce), RWOP |
+| **CephFS (file)** | POSIX shared filesystem | Shared config, ML datasets, multi-writer | RWX (ReadWriteMany) |
+| **RGW (object)** | S3/Swift API | Backups, static assets, logs | Not a PVC — accessed via S3 API from within pods |
+
+### Storage classes and persistent volumes
+Kubernetes `StorageClass` objects reference a Rook-Ceph CSI provisioner (`rook-ceph.rbd.csi.ceph.com` or `rook-ceph.cephfs.csi.ceph.com`) and a `CephBlockPool`/`CephFilesystem` name as parameters. When a `PersistentVolumeClaim` requests that StorageClass, the CSI controller creates the backing RBD image or CephFS subvolume and a bound `PersistentVolume`.
+
+### Quorum, monitors, managers, and OSDs
+MONs need a strict majority (`floor(n/2)+1`) online to maintain quorum and accept writes to the cluster map. Losing quorum (e.g., 2 of 3 MONs down) halts *all* cluster I/O, not just metadata — this is why MON count and placement across failure domains is critical. MGRs are active/standby; losing the active MGR briefly disables dashboard/metrics but not data I/O.
+
+### Capacity planning and raw versus usable capacity
+Raw capacity is the sum of all OSD disk sizes. Usable capacity must account for: replication/EC overhead (see table above), the `mon_osd_full_ratio`/`nearfull_ratio` safety margins (Ceph refuses writes at ~95% full by default), and reserved headroom for recovery (losing a host must not push remaining OSDs past full). A common rule of thumb: **never plan to use more than ~70% of raw capacity** once replication overhead and recovery headroom are subtracted, so 3x replication with 70% raw-utilization target ≈ 23% actually usable of raw disk.
+
+### Recovery, backfilling, rebalancing, and scrubbing
+- **Recovery:** Rebuilding PG replicas lost due to an OSD/host failure, using the acting set's remaining copies.
+- **Backfilling:** Migrating PGs to a new/underutilized OSD (e.g., after adding a disk) — throttled to avoid saturating client I/O.
+- **Rebalancing:** The broader process of the CRUSH map redistributing PGs when the topology changes (OSD added/removed).
+- **Scrubbing:** Background data-integrity verification. Light scrubs check metadata daily; deep scrubs read all data and compare checksums (weekly by default) — deep scrubs are I/O-intensive and are a common cause of unexpected latency spikes if not scheduled carefully.
+
+---
+
+## 3. Prerequisites and Planning
+
+**Why this matters:** Most Rook-Ceph production incidents trace back to a planning decision made (or skipped) before install day — undersized MON disks, shared network paths, or OSDs on unsuitable drives.
+
+### Kubernetes requirements
+- Kubernetes 1.28+ (check the Rook release compatibility matrix for your exact Rook version — **[VERSION NOTE]** Rook drops support for older K8s minor versions roughly a year after K8s EOL).
+- RBAC enabled, a CNI that supports NetworkPolicy if you intend to isolate the storage namespace.
+- `nodes` with raw, unformatted block devices for OSDs — not partitions carved out of the OS disk in production.
+
+### Supported operating-system and kernel considerations
+- A recent Linux kernel (5.x+) is strongly recommended for CephFS kernel-client mount performance and RBD kernel-module features (e.g., `krbd` exclusive-lock, layering).
+- `lsblk`, `udev`, and `LVM2` must be present on nodes — Rook uses `ceph-volume` (LVM-backed by default) to prepare OSDs.
+- Ensure `AppArmor`/`SELinux` policies (if enforced) permit privileged containers — Rook's OSD, MON, and CSI node-plugin pods run privileged.
+
+### Node, disk, CPU, memory, and network requirements
+| Component | Minimum (dev/test) | Recommended (production) |
+|---|---|---|
+| MON nodes | 3 nodes, 1 vCPU, 2GB RAM, small fast disk | 3–5 nodes across failure domains, dedicated SSD for MON store |
+| OSD node CPU | 0.5 vCPU per OSD | 1–2 vCPU per OSD (more for NVMe) |
+| OSD node RAM | 2GB per OSD | 4GB+ per OSD (BlueStore cache) |
+| Network | 1GbE | 10GbE+ separate public/cluster networks |
+| Disks | Any block device | Enterprise SSD/NVMe, avoid consumer SSDs (no power-loss protection) |
+
+**[PRODUCTION WARNING]** Running OSDs on consumer-grade SSDs without power-loss protection risks silent data loss on power failure and dramatically worse sync-write latency — do not use them for production Ceph.
+
+### Disk preparation and device discovery
+Disks must be **raw and unformatted** (no partition table, no filesystem signature) for Rook to claim them automatically via `deviceFilter` or explicit device lists. Use `wipefs -a <device>` and `sgdisk --zap-all <device>` to clean a previously-used disk **[DANGEROUS — destroys all data on the device, verify the device path three times before running]**.
+
+### Time synchronization, DNS, MTU, and networking
+- **NTP/chrony** must be running and synchronized on every node — MON Paxos and OSD heartbeats are timing-sensitive; clock skew beyond ~50ms can cause spurious `MON_CLOCK_SKEW` warnings and quorum instability.
+- Cluster-internal DNS resolution must work for pod-to-pod communication (standard CoreDNS is sufficient).
+- If using jumbo frames (MTU 9000) for the cluster network, **every hop** (switches, NICs, CNI overlay) must agree — a single mismatched MTU causes silent packet drops and manifests as slow ops, not a clear error.
+
+### Recommended production topology
+Minimum 3 dedicated storage nodes (for `host`-level failure domain with 3x replication), ideally spread across racks/PDUs. Separate **public network** (client ↔ Ceph) and **cluster network** (OSD ↔ OSD replication traffic) where bandwidth allows — reduces contention between client I/O and recovery traffic.
+
+### Failure-domain design
+Decide your failure domain (`host`, `rack`, `datacenter`) *before* first deployment — changing it later triggers a full data reshuffle. For a single-rack deployment, `host` is the practical default; multi-rack production deployments should set `rack` as the failure domain in the CRUSH rule.
+
+### Security and access-control considerations
+Plan namespace isolation (`rook-ceph` operator namespace vs a separate `rook-ceph-cluster` namespace for multi-cluster setups), which teams get `CephBlockPool`/`CephFilesystem` creation rights, and whether the toolbox (which holds cluster-admin Ceph credentials) is restricted via RBAC.
+
+### Capacity and performance planning
+Size for **3-year growth**, not day-1 usage — expanding a live cluster is supported but each expansion triggers rebalancing I/O. Benchmark expected IOPS/throughput needs against the aggregate disk count and network bandwidth *before* choosing replication vs EC.
+
+
+---
+
+## 4. Installation
+
+**Why this matters:** The order of operations (operator → cluster CR → toolbox → verification) matters, and a misconfigured `CephCluster` spec is far more disruptive to fix after data is already stored than before.
+
+### Installing Rook-Ceph using manifests
+```bash
+git clone --single-branch --branch v1.15.0 https://github.com/rook/rook.git
+cd rook/deploy/examples
+kubectl create -f crds.yaml -f common.yaml -f operator.yaml
+kubectl -n rook-ceph get pods   # wait for rook-ceph-operator pod to be Running
+```
+**[VERSION NOTE]** Always check out the git tag matching the Rook version you intend to run — `main` branch manifests can be ahead of any released image.
+
+### Installing with Helm
+```bash
+helm repo add rook-release https://charts.rook.io/release
+helm repo update
+helm install --create-namespace --namespace rook-ceph rook-ceph rook-release/rook-ceph --version v1.15.0
+helm install --create-namespace --namespace rook-ceph rook-ceph-cluster \
+  --set operatorNamespace=rook-ceph rook-release/rook-ceph-cluster --version v1.15.0
+```
+
+### Deploying the Rook operator
+The operator Deployment (`rook-ceph-operator`) is what watches CRDs; it must be `Running` and healthy before creating a `CephCluster`. Key `operator.yaml` settings to review: `ROOK_CSI_ENABLE_RBD`, `ROOK_CSI_ENABLE_CEPHFS`, `ROOK_ENABLE_DISCOVERY_DAEMON` (device discovery DaemonSet), and `ROOK_LOG_LEVEL`.
+
+### Creating a CephCluster resource — development/test example
+```yaml
+# cluster-test.yaml — DEVELOPMENT/TEST ONLY: single MON, no host failure-domain safety
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  name: <cluster-name>
+  namespace: rook-ceph
+spec:
+  cephVersion:
+    image: quay.io/ceph/ceph:v18.2.4   # pin an explicit tag; never use "latest" in any environment
+  dataDirHostPath: /var/lib/rook
+  mon:
+    count: 1                # test only — no quorum resilience
+    allowMultiplePerNode: true
+  mgr:
+    count: 1
+  dashboard:
+    enabled: true
+  storage:
+    useAllNodes: true
+    useAllDevices: true      # test only — claims every raw disk found, verify node has no other-purpose disks
+```
+
+### Creating a CephCluster resource — production example
+```yaml
+# cluster-prod.yaml — PRODUCTION
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  name: <cluster-name>
+  namespace: rook-ceph
+spec:
+  cephVersion:
+    image: quay.io/ceph/ceph:v18.2.4
+    allowUnsupported: false
+  dataDirHostPath: /var/lib/rook
+  mon:
+    count: 3                       # odd number, spread across 3 distinct hosts
+    allowMultiplePerNode: false
+  mgr:
+    count: 2                       # active/standby
+    modules:
+      - name: pg_autoscaler
+        enabled: true
+  dashboard:
+    enabled: true
+    ssl: true
+  network:
+    provider: host                 # or "multus" for dedicated public/cluster NICs
+  storage:
+    useAllNodes: false
+    useAllDevices: false
+    nodes:
+      - name: "<node-1-hostname>"
+        devices:
+          - name: "<device>"       # e.g. sdb — must be raw, unformatted
+      - name: "<node-2-hostname>"
+        devices:
+          - name: "<device>"
+      - name: "<node-3-hostname>"
+        devices:
+          - name: "<device>"
+    config:
+      osdsPerDevice: "1"
+  resources:
+    mon:
+      requests: {cpu: "1", memory: "2Gi"}
+      limits: {memory: "2Gi"}
+    osd:
+      requests: {cpu: "2", memory: "4Gi"}
+      limits: {memory: "4Gi"}
+  priorityClassName: system-node-critical
+  disruptionManagement:
+    managePodBudgets: true         # lets Rook manage PDBs so drains don't break quorum
+  healthCheck:
+    daemonHealth:
+      mon: {disabled: false, interval: 45s}
+```
+**[PRODUCTION WARNING]** `useAllNodes: true`/`useAllDevices: true` is convenient for dev but dangerous in production — an operator adding a new node for an unrelated workload could unintentionally donate its disks to the Ceph cluster. Always enumerate `nodes`/`devices` explicitly in production.
+
+### Deploying the Ceph toolbox
+```yaml
+# toolbox.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rook-ceph-tools
+  namespace: rook-ceph
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: rook-ceph-tools}}
+  template:
+    metadata: {labels: {app: rook-ceph-tools}}
+    spec:
+      containers:
+        - name: rook-ceph-tools
+          image: quay.io/ceph/ceph:v18.2.4
+          command: ["/bin/bash"]
+          args: ["-m", "-c", "/usr/bin/toolbox.sh"]
+          env:
+            - name: ROOK_CEPH_USERNAME
+              valueFrom: {secretKeyRef: {name: rook-ceph-mon, key: ceph-username}}
+            - name: ROOK_CEPH_SECRET
+              valueFrom: {secretKeyRef: {name: rook-ceph-mon, key: ceph-secret}}
+          volumeMounts:
+            - {mountPath: /etc/ceph, name: ceph-config}
+            - {mountPath: /etc/rook, name: mon-endpoint-volume}
+      volumes:
+        - {name: ceph-config, emptyDir: {}}
+        - name: mon-endpoint-volume
+          configMap:
+            name: rook-ceph-mon-endpoints
+            items: [{key: data, path: mon-endpoints}]
+```
+```bash
+kubectl -n rook-ceph exec -it deploy/rook-ceph-tools -- bash
+```
+
+### Verifying cluster health
+```bash
+ceph status                 # overall health, quorum, OSD count, PG state
+ceph osd status              # per-OSD up/in state and usage
+ceph osd tree                 # CRUSH hierarchy view
+kubectl -n rook-ceph get cephcluster           # Rook's own view of cluster phase/health
+kubectl -n rook-ceph get pods -o wide
+```
+A newly-healthy cluster should show `HEALTH_OK`, all MONs `in quorum`, and all expected OSDs `up`/`in`.
+
+---
+
+## 5. Storage Provisioning
+
+**Why this matters:** Pools and StorageClasses are the contract between application teams and the storage layer — get replication/failure-domain settings wrong here and every PVC created against that StorageClass inherits the mistake.
+
+### Creating CephBlockPool resources
+```yaml
+# blockpool-prod.yaml
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: <pool-name>
+  namespace: rook-ceph
+spec:
+  failureDomain: host            # match your planned failure-domain design (Ch. 3)
+  replicated:
+    size: 3                      # 3x replication
+    requireSafeReplicaSize: true # refuses size<3 unless explicitly overridden
+  parameters:
+    compression_mode: none        # "aggressive"/"passive" trade CPU for space
+```
+
+### Creating Kubernetes StorageClasses for RBD
+```yaml
+# storageclass-rbd.yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rook-ceph-block
+provisioner: rook-ceph.rbd.csi.ceph.com
+parameters:
+  clusterID: rook-ceph
+  pool: <pool-name>
+  imageFormat: "2"
+  imageFeatures: layering
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: rook-ceph
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: rook-ceph
+  csi.storage.k8s.io/fstype: ext4
+allowVolumeExpansion: true
+reclaimPolicy: Delete            # use "Retain" for production data you cannot afford to lose on PVC deletion
+```
+**[PRODUCTION WARNING]** `reclaimPolicy: Delete` means deleting the PVC deletes the underlying RBD image immediately and irreversibly. For stateful production data, use `Retain` and reclaim manually after verification.
+
+### Provisioning ReadWriteOnce volumes
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: <pvc-name>}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: rook-ceph-block
+  resources: {requests: {storage: 20Gi}}
+```
+
+### Configuring CephFS and shared ReadWriteMany volumes
+```yaml
+# filesystem.yaml
+apiVersion: ceph.rook.io/v1
+kind: CephFilesystem
+metadata: {name: <fs-name>, namespace: rook-ceph}
+spec:
+  metadataPool:
+    replicated: {size: 3}
+  dataPools:
+    - name: data0
+      failureDomain: host
+      replicated: {size: 3}
+  metadataServer:
+    activeCount: 1              # increase for multi-active MDS (see version note)
+    activeStandby: true
+```
+**[VERSION NOTE]** Multi-active MDS (`activeCount > 1`) is stable in recent Ceph releases but adds directory-fragmentation complexity — start with `activeCount: 1` unless metadata throughput is a proven bottleneck.
+
+```yaml
+# storageclass-cephfs.yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: rook-cephfs}
+provisioner: rook-ceph.cephfs.csi.ceph.com
+parameters:
+  clusterID: rook-ceph
+  fsName: <fs-name>
+  pool: <fs-name>-data0
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-cephfs-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-cephfs-node
+  csi.storage.k8s.io/node-stage-secret-namespace: rook-ceph
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+```
+
+### Configuring object storage with RGW
+```yaml
+# objectstore.yaml
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStore
+metadata: {name: <store-name>, namespace: rook-ceph}
+spec:
+  metadataPool: {failureDomain: host, replicated: {size: 3}}
+  dataPool: {failureDomain: host, erasureCoded: {dataChunks: 4, codingChunks: 2}}
+  gateway:
+    port: 80
+    instances: 2
+```
+
+### Creating object-store users and buckets
+```yaml
+apiVersion: ceph.rook.io/v1
+kind: CephObjectStoreUser
+metadata: {name: <user-name>, namespace: rook-ceph}
+spec:
+  store: <store-name>
+  displayName: "<display-name>"
+```
+Bucket creation is typically done via a `StorageClass` + `ObjectBucketClaim` (OBC), which auto-provisions a bucket and credentials Secret:
+```yaml
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata: {name: <bucket-claim-name>}
+spec:
+  generateBucketName: <bucket-prefix>
+  storageClassName: <rgw-bucket-storageclass>
+```
+
+### PersistentVolumeClaim examples
+See the RWO example above; for CephFS, only `accessModes: [ReadWriteMany]` differs.
+
+### Volume expansion
+```bash
+kubectl patch pvc <pvc-name> -p '{"spec":{"resources":{"requests":{"storage":"50Gi"}}}}'
+```
+Requires `allowVolumeExpansion: true` on the StorageClass and a filesystem that supports online growth (ext4/xfs do).
+
+### Volume snapshots and cloning
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata: {name: rook-ceph-block-snapclass}
+driver: rook-ceph.rbd.csi.ceph.com
+parameters:
+  clusterID: rook-ceph
+  csi.storage.k8s.io/snapshotter-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/snapshotter-secret-namespace: rook-ceph
+deletionPolicy: Delete
+```
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshot
+metadata: {name: <snapshot-name>}
+spec:
+  volumeSnapshotClassName: rook-ceph-block-snapclass
+  source: {persistentVolumeClaimName: <pvc-name>}
+```
+**Note:** an RBD snapshot is a crash-consistent point-in-time copy of the block device, not an application-consistent backup — see Chapter 12.
+
+### Importing and exporting data
+Use `rbd export`/`rbd import` (via the toolbox) for offline image migration, or CSI volume cloning (`dataSource: {kind: PersistentVolumeClaim, name: ...}` in a new PVC spec) for in-cluster clone-to-new-PVC.
+
+### Encryption options
+RBD PVCs can be encrypted per-volume using a `csi.storage.k8s.io/encrypted: "true"` StorageClass parameter with a KMS-backed passphrase (Vault, Kubernetes Secret-backed KMS). **[VERSION NOTE]** OSD-level encryption-at-rest (`encryptedDevice: "true"` in the CephCluster storage spec) is a separate mechanism from per-PVC RBD encryption — choose one based on your threat model (whole-disk vs per-tenant volume).
+
+---
+
+## 6. Kubernetes Integration
+
+**Why this matters:** Rook-Ceph doesn't operate in isolation from the scheduler — pod placement, drains, and disruption budgets all interact with Ceph's own failure-domain assumptions, and getting this wrong can turn a routine node drain into a quorum outage.
+
+### Rook-Ceph CSI drivers
+Two CSI driver instances run: `rook-ceph.rbd.csi.ceph.com` (block) and `rook-ceph.cephfs.csi.ceph.com` (file). Each has a **controller plugin** (Deployment — handles provisioning/attach/detach/snapshot API calls) and a **node plugin** (DaemonSet — handles the actual mount on each node).
+
+### Controller and node plugins
+```bash
+kubectl -n rook-ceph get pods -l app=csi-rbdplugin           # node plugin, one per node
+kubectl -n rook-ceph get pods -l app=csi-rbdplugin-provisioner # controller plugin
+```
+
+### StorageClasses, PVCs, PVs, and volume attachment
+Provisioning flow: PVC created → CSI controller plugin creates RBD image/CephFS subvolume + PV → scheduler places the pod → CSI node plugin on that node stages and publishes the volume into the pod's mount namespace. `VolumeAttachment` objects track block-device attachment state for RWO volumes.
+
+### Topology-aware provisioning
+For multi-zone/rack clusters, use `volumeBindingMode: WaitForFirstConsumer` on the StorageClass so the PV is provisioned in a CRUSH-topology location that matches where the pod is actually scheduled, rather than provisioning before scheduling decides placement.
+
+### Scheduling workloads with storage constraints
+Use `nodeAffinity`/`nodeSelector` to keep storage-heavy pods off dedicated Ceph storage nodes if compute and storage nodes are meant to be separate; conversely, taint storage nodes (`node-role: storage-node:NoSchedule`) and give Rook's daemon pods matching `tolerations` so only Ceph workloads land there.
+```yaml
+# Example taint on a dedicated storage node
+tolerations:
+  - key: "storage-node"
+    operator: "Equal"
+    value: "true"
+    effect: "NoSchedule"
+```
+
+### Pod disruption budgets and maintenance
+Setting `disruptionManagement.managePodBudgets: true` in the CephCluster spec lets Rook automatically create/adjust PDBs for MON and OSD pods so a `kubectl drain` cannot take down more MONs/OSDs than the cluster can tolerate without losing quorum or data redundancy. **[DANGEROUS]** Disabling this and draining nodes manually without checking `ceph status` first can cause a self-inflicted quorum loss.
+
+### StatefulSets and databases on Rook-Ceph
+RBD (RWO) is the right choice for PostgreSQL/MySQL-style single-writer databases; do not put a database's data directory on CephFS (RWX) — POSIX file-locking semantics and latency characteristics differ enough that most databases are only tested/supported on block storage. Use `volumeClaimTemplates` in the StatefulSet referencing `rook-ceph-block`.
+
+### Backup and disaster-recovery integration
+CSI volume snapshots (Ch. 5) integrate with backup tools like Velero (with the CSI plugin) for cluster-level backup orchestration; RGW supports bucket-level replication for object DR. See Chapter 12 for the full picture.
+
+---
+
+## 7. Operations and Administration
+
+**Why this matters:** Day-2 operations are where most Ceph time is spent. Knowing the right command for the right question — and which commands are safe to run live — is the difference between routine maintenance and an incident.
+
+### Essential kubectl commands
+```bash
+kubectl -n rook-ceph get cephcluster                       # cluster phase/health summary
+kubectl -n rook-ceph get pods -o wide                       # daemon pod placement/status
+kubectl -n rook-ceph logs -l app=rook-ceph-operator --tail=200   # operator reconciliation logs
+kubectl -n rook-ceph get cephblockpool,cephfilesystem,cephobjectstore
+```
+
+### Essential ceph and ceph status commands
+```bash
+ceph status                    # top-level health/quorum/PG summary
+ceph -w                        # live-tail cluster events
+ceph df                        # pool-level capacity usage
+ceph osd df tree               # per-OSD utilization + CRUSH tree
+ceph health detail             # expanded reason for any WARN/ERR
+```
+
+### Checking OSD, MON, MGR, pool, and CSI health
+```bash
+ceph osd status                # OSD up/in state
+ceph mon stat                  # MON quorum membership
+ceph mgr stat                  # active/standby MGR
+ceph osd pool ls detail        # pool replication/PG settings
+kubectl -n rook-ceph get pods -l app=csi-rbdplugin           # CSI node-plugin health
+```
+
+### Monitoring capacity and performance
+```bash
+ceph df detail                 # per-pool used/available/%used
+ceph osd perf                  # per-OSD commit/apply latency
+rados df                       # per-pool object counts and I/O
+```
+
+### Scaling OSDs and cluster nodes
+Add a node to the `storage.nodes` list (or attach a new raw disk to an existing node's `devices` list) in the CephCluster CR and apply — the operator detects the new device and provisions an OSD automatically. Rebalancing begins immediately; throttle with `osd_max_backfills`/`osd_recovery_max_active` if client I/O is impacted (see Ch. 10).
+
+### Replacing a failed disk
+See the full runbook in Chapter 14 — summary: mark OSD `out`, wait for rebalance, remove the OSD, physically replace disk, let Rook auto-provision the new device.
+
+### Removing OSDs safely
+```bash
+ceph osd out <osd-id>                                   # stop new data placement, data migrates off
+# wait for "ceph status" to show active+clean
+ceph osd down <osd-id>
+ceph osd purge <osd-id> --yes-i-really-mean-it           # [DANGEROUS] irreversible removal from CRUSH map
+```
+**[DANGEROUS]** Never `purge` an OSD before confirming `ceph status` shows `HEALTH_OK`/`active+clean` — purging before data has fully migrated risks data loss for any PG still degraded on that OSD.
+
+### Upgrading Rook and Ceph
+See Chapter 13 in full.
+
+### Changing cluster configuration
+```bash
+ceph config set <daemon-type> <option> <value>          # runtime config, no restart needed for most options
+ceph config dump                                          # view current runtime overrides
+```
+Prefer `ceph config set` over editing `ceph.conf` directly — Rook does not manage `ceph.conf` as the source of truth in recent versions; runtime config is centrally stored in the MON config store.
+
+### Managing maintenance windows
+Before planned node maintenance: verify `ceph status` is `HEALTH_OK`, confirm PDBs will tolerate the drain (`kubectl get pdb -n rook-ceph`), then drain. Avoid draining more than one storage node at a time unless you've explicitly verified the failure domain and replica count tolerate it.
+
+### Handling node drains and reboots
+```bash
+kubectl drain <node> --ignore-daemonsets --delete-emptydir-data
+# after maintenance:
+kubectl uncordon <node>
+```
+With `managePodBudgets: true`, the drain will block automatically if it would violate MON/OSD availability — treat a stuck drain as a signal to check `ceph status`, not something to force through.
+
+### Safe cleanup and decommissioning
+See the full decommissioning runbook in Chapter 14. Never delete a `CephCluster` CR or its `dataDirHostPath` before confirming all pool data has been migrated/backed up elsewhere — deletion is not reversible without external backups.
+
+---
+
+## 8. Monitoring and Observability
+
+**Why this matters:** Ceph degrades gracefully by design — a cluster can run in a degraded state for days without an outage, which means you will not notice problems without active monitoring. Alerting is not optional in production.
+
+### Prometheus metrics
+Enable the MGR Prometheus module (`ceph mgr module enable prometheus`, or via `dashboard.enabled`/monitoring settings in the CephCluster CR). Rook ships a `ServiceMonitor` CRD (`monitoring.yaml` in the examples) for Prometheus Operator to scrape MGR metrics automatically.
+
+### Grafana dashboards
+Rook provides example Grafana dashboard JSON (Ceph Cluster, OSD, Pool detail) importable into an existing Grafana instance pointed at the Prometheus data source scraping the MGR exporter.
+
+### Important alerts
+| Alert | Trigger | Severity |
+|---|---|---|
+| `CephHealthError` | `HEALTH_ERR` | Critical |
+| `CephHealthWarning` | `HEALTH_WARN` sustained | Warning |
+| `CephOSDDown` | OSD down | Warning/Critical (scale with count) |
+| `CephOSDNearFull` | OSD >85% used | Warning |
+| `CephOSDFull` | OSD >95% used | Critical — I/O will stall |
+| `CephMonQuorumAtRisk` | Fewer than `n/2+1` MONs | Critical |
+| `CephPGsInactive` | Inactive PGs | Critical — I/O blocked for those PGs |
+
+### Logs to collect
+Operator logs (`rook-ceph-operator`), per-daemon logs (`ceph -w` output, or `/var/log/ceph` inside daemon pods via `dataDirHostPath`), and CSI plugin logs for mount/attach failures.
+
+### Health-check procedures
+Daily: `ceph status`, `ceph df`, alert review. Weekly: `ceph osd df tree` for utilization skew, review scrub completion (`ceph pg dump | grep scrub`). Monthly: capacity trend review against growth plan.
+
+### Useful SLOs and operational indicators
+- MON quorum: always `n/2+1` or better — track as an uptime SLO.
+- OSD apply/commit latency (`ceph osd perf`): flag sustained values well above your baseline.
+- % PGs `active+clean`: should be effectively 100% outside of planned maintenance/recovery windows.
+- Cluster capacity: alert well before `nearfull_ratio` (85% default) to allow time for expansion.
+
+### Example Prometheus alert rules
+```yaml
+groups:
+  - name: ceph-custom
+    rules:
+      - alert: CephOSDNearFullCustom
+        expr: ceph_osd_stat_bytes_used / ceph_osd_stat_bytes > 0.85
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "OSD {{ $labels.ceph_daemon }} is over 85% full"}
+      - alert: CephMonQuorumLow
+        expr: ceph_mon_quorum_status < 1
+        for: 2m
+        labels: {severity: critical}
+        annotations: {summary: "MON quorum at risk"}
+```
+
+---
+
+## 9. Troubleshooting
+
+**Why this matters:** Ceph surfaces problems as terse state names (`HEALTH_WARN`, `undersized`, `peering`) that map to very different root causes and urgency levels. A decision-oriented approach prevents both under-reacting to a critical issue and over-reacting (e.g., purging OSDs) to a transient one.
+
+```mermaid
+flowchart TD
+    A[ceph status shows non-OK] --> B{HEALTH_WARN or HEALTH_ERR?}
+    B -->|WARN| C[Check ceph health detail]
+    B -->|ERR| D[Treat as urgent - check PG/OSD/MON state immediately]
+    C --> E{Capacity-related?}
+    C --> F{PG-state related?}
+    C --> G{Daemon down?}
+    E -->|yes| E1[See: Full/near-full OSDs]
+    F -->|yes| F1[See: PGs stuck/degraded]
+    G -->|yes| G1[See: OSDs down/out, MON quorum]
+```
+
+### HEALTH_WARN and HEALTH_ERR states
+- **Symptoms:** `ceph status` shows non-`HEALTH_OK`.
+- **Likely causes:** Wide range — always run `ceph health detail` first to get the specific reason code.
+- **Diagnostic commands:** `ceph health detail`, `ceph status`, `ceph -w`.
+- **Safe remediation:** Address root cause per the specific reason (see below sections).
+- **Dangerous actions to avoid:** Do not run bulk-remediation commands (`ceph osd purge`, `ceph pg repair` on many PGs at once) before identifying the specific cause.
+- **Verification:** `ceph status` returns to `HEALTH_OK`.
+
+### OSDs down or out
+- **Symptoms:** `ceph osd status` shows an OSD `down` and/or `out`.
+- **Likely causes:** Disk failure, OOM-killed OSD pod, node failure, network partition, corrupted BlueStore.
+- **Diagnostic commands:** `kubectl -n rook-ceph get pods -l app=rook-ceph-osd -o wide`, `kubectl -n rook-ceph logs <osd-pod>`, `ceph osd tree`, `dmesg | grep -i error` on the host.
+- **Safe remediation:** If the pod crashed transiently, let Rook/K8s restart it and watch `ceph status`. If the underlying disk failed, follow the disk-replacement runbook (Ch. 14) rather than forcing the OSD back `in`.
+- **Dangerous actions to avoid:** Do not `ceph osd purge` an OSD that's merely `down` (not confirmed failed) — this discards it from CRUSH and forces unnecessary rebalancing.
+- **Verification:** OSD returns to `up`/`in`, `ceph status` shows `active+clean`.
+
+### Full and near-full OSDs
+- **Symptoms:** `HEALTH_WARN`/`ERR` mentioning `nearfull`/`full` OSDs; writes may stall entirely if `full`.
+- **Likely causes:** Uneven CRUSH weighting, insufficient overall capacity, a runaway application writing excessively.
+- **Diagnostic commands:** `ceph osd df tree` (sorted by %USE), `ceph df`.
+- **Safe remediation:** Reweight the specific OSD down temporarily (`ceph osd reweight <id> 0.9`) to relieve pressure while investigating; add capacity if the cluster is genuinely near its overall limit.
+- **Dangerous actions to avoid:** Do not raise `mon_osd_full_ratio` as a "fix" — this removes Ceph's built-in protection against actually running out of space mid-write.
+- **Verification:** `ceph osd df tree` shows balanced utilization, `HEALTH_OK`.
+
+### Slow operations
+- **Symptoms:** `HEALTH_WARN` "slow ops" / "slow requests".
+- **Likely causes:** Overloaded/failing disk, network latency/packet loss, deep scrub contention, undersized cluster for the workload.
+- **Diagnostic commands:** `ceph health detail` (names the specific OSD), `ceph osd perf`, check `dmesg`/SMART data on the named disk.
+- **Safe remediation:** If tied to scrubbing, consider adjusting scrub scheduling (Ch. 10); if a specific disk is failing, plan replacement.
+- **Dangerous actions to avoid:** Don't blanket-disable scrubbing long-term as a workaround — you lose data-integrity verification.
+- **Verification:** Slow-ops warning clears, latency returns to baseline.
+
+### PGs stuck, degraded, inactive, or undersized
+- **Symptoms:** `ceph status` PG states other than `active+clean`.
+- **Likely causes:** OSD down (degraded/undersized), insufficient OSDs for the pool's failure domain (stuck), network partition (peering stuck), CRUSH map can't satisfy placement rules.
+- **Diagnostic commands:** `ceph pg dump_stuck`, `ceph pg <pgid> query` for a specific PG's peering state.
+- **Safe remediation:** Restore the underlying OSD/node if that's the cause; for genuinely corrupted PGs, `ceph pg repair <pgid>` targets one PG at a time.
+- **Dangerous actions to avoid:** Never run `ceph pg force_create_pg` unless you've confirmed data loss is unavoidable and understand you're accepting it — this is a last resort, not a first troubleshooting step.
+- **Verification:** PG state returns to `active+clean`.
+
+### MON quorum problems
+- **Symptoms:** `ceph status` shows fewer MONs `in quorum` than deployed, or cluster I/O halted entirely.
+- **Likely causes:** Network partition between MON nodes, clock skew, a MON pod crash-looping.
+- **Diagnostic commands:** `ceph mon stat`, `kubectl -n rook-ceph get pods -l app=rook-ceph-mon`, `kubectl -n rook-ceph logs <mon-pod>`, check NTP sync on MON hosts.
+- **Safe remediation:** Fix the underlying network/clock/pod issue and let quorum re-establish; see Chapter 14's "recovering from a failed monitor" runbook if a MON needs manual recovery.
+- **Dangerous actions to avoid:** Do not manually edit the monmap or force-remove a MON while quorum is already degraded — you can push below the recoverable threshold.
+- **Verification:** All expected MONs show `in quorum`.
+
+### Failed PVC provisioning
+- **Symptoms:** PVC stuck `Pending`.
+- **Likely causes:** StorageClass references a pool/filesystem that doesn't exist, CSI provisioner secret misconfigured, CSI controller pod unhealthy.
+- **Diagnostic commands:** `kubectl describe pvc <name>` (events show the CSI error), `kubectl -n rook-ceph logs -l app=csi-rbdplugin-provisioner`.
+- **Safe remediation:** Correct the StorageClass parameters/secrets; ensure the referenced `CephBlockPool`/`CephFilesystem` is `Ready`.
+- **Verification:** PVC transitions to `Bound`.
+
+### Volume attachment and mount failures
+- **Symptoms:** Pod stuck in `ContainerCreating`, events show mount timeout.
+- **Likely causes:** CSI node plugin unhealthy on the target node, stale `VolumeAttachment`, RBD image already exclusively locked by another node (RWO conflict).
+- **Diagnostic commands:** `kubectl describe pod <pod>`, `kubectl -n rook-ceph logs -l app=csi-rbdplugin` (node plugin on that host).
+- **Safe remediation:** Restart the CSI node plugin pod on the affected node if it's unhealthy; confirm no other pod on another node still holds the RBD lock (check for a stuck terminating pod).
+- **Verification:** Pod transitions to `Running`, volume mounted.
+
+### CephFS mount issues
+- **Symptoms:** RWX mount fails or hangs.
+- **Likely causes:** MDS not `active` (check `ceph fs status`), kernel-client incompatibility, network issue between node and MDS.
+- **Diagnostic commands:** `ceph fs status`, `ceph mds stat`.
+- **Safe remediation:** Ensure MDS is active/healthy; verify kernel version supports the CephFS features in use.
+- **Verification:** Mount succeeds, `ceph fs status` shows the MDS `active`.
+
+### RGW access problems
+- **Symptoms:** S3 API calls fail (403/connection refused).
+- **Likely causes:** RGW pod down, object-store user credentials mismatched, `CephObjectStore` not `Ready`.
+- **Diagnostic commands:** `kubectl -n rook-ceph get pods -l app=rook-ceph-rgw`, `kubectl -n rook-ceph get cephobjectstore`.
+- **Verification:** S3 calls succeed against the RGW endpoint.
+
+### CrashLoopBackOff in Rook or Ceph pods
+- **Symptoms:** Any Rook/Ceph pod repeatedly restarting.
+- **Likely causes:** Resource limits too low (OOMKilled), corrupted local state in `dataDirHostPath`, bad CR configuration.
+- **Diagnostic commands:** `kubectl -n rook-ceph describe pod <pod>` (check `Last State: Terminated Reason`), `kubectl -n rook-ceph logs <pod> --previous`.
+- **Safe remediation:** Increase resource requests/limits if OOMKilled; for MON, follow the monitor-recovery runbook rather than deleting `dataDirHostPath` blindly.
+- **Dangerous actions to avoid:** Do not delete `dataDirHostPath` on a MON node without first confirming other MONs retain quorum.
+
+### Network, DNS, and MTU problems
+- **Symptoms:** Intermittent slow ops, OSD flapping, CSI timeouts, with no clear disk-level cause.
+- **Diagnostic commands:** `ping`/`iperf3` between nodes, check for MTU mismatches (`ip link show`), CoreDNS pod health.
+- **Safe remediation:** Align MTU end-to-end; fix DNS resolution for `*.rook-ceph.svc.cluster.local`.
+
+### Disk discovery failures
+- **Symptoms:** Expected OSD not created despite a raw disk being present.
+- **Likely causes:** Disk has residual filesystem/partition signature, `deviceFilter` doesn't match, discovery daemon not running.
+- **Diagnostic commands:** `kubectl -n rook-ceph logs -l app=rook-discover`, `lsblk -f <device>` on the node.
+- **Safe remediation:** Wipe the disk (Ch. 3) if it has stale signatures, correct the `deviceFilter`/device list.
+
+### Node failure and recovery
+- **Symptoms:** Node `NotReady`, its OSDs/MON show `down`.
+- **Safe remediation:** If temporary, let Ceph recover once the node returns. If permanent, follow the node-replacement path in Chapter 14 (remove old OSDs cleanly, add replacement node's disks).
+
+### Unbalanced data
+- **Symptoms:** `ceph osd df tree` shows large %USE variance across OSDs of similar size.
+- **Likely causes:** PG autoscaler disabled or PG count too low, uneven CRUSH weights.
+- **Safe remediation:** Enable `pg_autoscaler`, or run `ceph balancer on` (MGR balancer module) to gradually even out placement.
+
+### Performance degradation
+- **Symptoms:** Client-observed latency/throughput regression without a clear health alert.
+- **Diagnostic commands:** `ceph osd perf`, check for active deep-scrubs/recovery (`ceph -s`), `rados bench` for a baseline comparison.
+- **Safe remediation:** See Chapter 10 for tuning; often traced to scrub scheduling or a single slow disk.
+
+---
+
+## 10. Performance Tuning
+
+**Why this matters:** Ceph's default settings are conservative and workload-agnostic; production performance work is almost always about matching pool/PG/hardware configuration to the actual I/O pattern rather than chasing a single magic setting.
+
+### Network design
+Aggregate OSD-to-OSD replication traffic (cluster network) scales with write throughput × replica count; undersized network is the single most common cause of "mysterious" latency at scale. 10GbE is a practical production floor; 25GbE+ for NVMe-heavy clusters.
+
+### Public and cluster networks
+Separating them (via `network.provider: multus` with dedicated NICs) prevents client reads/writes from contending with replication/recovery traffic — most impactful during recovery events, less critical for small clusters on a single fast NIC.
+
+### CPU and memory sizing
+BlueStore OSDs benefit from RAM for their internal cache (`osd_memory_target`, default ~4GB) — undersizing this increases read latency and cache-miss I/O to the underlying device.
+
+### BlueStore considerations
+BlueStore is the only supported OSD backend in current Ceph — it manages raw block devices directly (no intermediate filesystem), improving performance and enabling native checksumming/compression.
+
+### SSD and NVMe usage
+For rotational-disk clusters, place BlueStore's WAL and DB on a fast SSD/NVMe device shared across several HDD OSDs — this is the single highest-impact tuning change for HDD-backed clusters.
+
+### WAL and DB devices
+```yaml
+storage:
+  nodes:
+    - name: "<node-hostname>"
+      devices:
+        - name: "<hdd-device>"
+          config:
+            metadataDevice: "<nvme-device>"   # WAL+DB on fast device
+```
+**[PERFORMANCE TIP]** Size the DB partition at roughly 4% of the OSD's data size as a starting point (Ceph docs give more precise sizing guidance per release) — undersized DB partitions spill metadata back onto the slow HDD, eroding the benefit.
+
+### Replication versus erasure coding
+Revisit the Ch. 2 comparison table when tuning: EC pools save capacity but cost CPU and rebuild I/O — not a good fit for latency-sensitive RBD workloads even though it's technically supported.
+
+### Pool and PG configuration
+Enable the `pg_autoscaler` MGR module in production (default in recent Rook/Ceph) rather than hand-tuning PG counts — manual PG count mistakes (too few PGs) are a common cause of uneven OSD utilization and degraded parallelism.
+
+### Workload-specific recommendations
+| Workload | Recommendation |
+|---|---|
+| PostgreSQL/MySQL | RBD, 3x replication, `ext4`/`xfs`, avoid EC |
+| Redis | RBD, prioritize low commit latency (NVMe-backed pool) |
+| General web app static assets | RGW (object) or CephFS depending on access pattern |
+| ML training datasets | CephFS RWX for multi-pod shared read access |
+
+### Benchmarking with rados bench, fio, and Kubernetes workloads
+```bash
+rados bench -p <pool-name> 60 write --no-cleanup   # 60s write benchmark
+rados bench -p <pool-name> 60 seq                    # sequential read
+rados -p <pool-name> cleanup                          # remove benchmark objects afterward
+```
+For application-realistic numbers, run `fio` against an actual mounted PVC rather than relying solely on `rados bench`, which bypasses the CSI/filesystem layer.
+
+### Common tuning mistakes
+Chasing PG-count changes without enabling the autoscaler (causing repeated manual rebalancing); mixing HDD and NVMe OSDs in the same pool/CRUSH rule without separate device classes; setting replica size below 3 in production "to save space."
+
+---
+
+## 11. Security
+
+**Why this matters:** The toolbox pod and CSI provisioner secrets hold effectively cluster-admin Ceph credentials — treating them as casually as an application Secret is a common production security gap.
+
+### Ceph authentication and keyrings
+Ceph uses `cephx` for authentication; every daemon and client has a keyring with capability (`caps`) scoping (e.g., `mon 'allow r', osd 'allow rwx pool=<pool-name>'`). Rook auto-generates and rotates these into Kubernetes Secrets.
+
+### Kubernetes RBAC
+Restrict who can `kubectl exec` into the toolbox pod or read `rook-ceph-mon`/CSI provisioner Secrets — this is equivalent to Ceph cluster-admin access.
+
+### Secrets management
+Ceph credentials live as native Kubernetes Secrets in the `rook-ceph` namespace; consider a Secrets-store CSI driver or Vault integration if your org's policy requires centralized secret rotation/auditing beyond what Rook manages natively.
+
+### TLS and encryption in transit
+Enable `network.connections.encryption.enabled: true` (msgr2 on-wire encryption) in the CephCluster spec for encrypted OSD-to-OSD and client-to-cluster traffic. **[VERSION NOTE]** msgr2 encryption support and default posture has evolved across Ceph releases — verify current defaults for your pinned version.
+
+### Encryption at rest
+```yaml
+storage:
+  nodes:
+    - name: "<node-hostname>"
+      devices:
+        - name: "<device>"
+          config:
+            encryptedDevice: "true"   # LUKS-backed OSD encryption
+```
+
+### Network policies
+Apply `NetworkPolicy` to the `rook-ceph` namespace to restrict which namespaces/pods can reach MON/OSD/RGW service ports, especially if the cluster is multi-tenant.
+
+### Namespace isolation
+Use a separate cluster namespace from the operator namespace (`operatorNamespace` vs `spec.namespace` in Helm values) if running multiple isolated Ceph clusters from one operator.
+
+### Least-privilege access
+Scope `CephBlockPool`/`StorageClass` access via Kubernetes RBAC so application teams can create PVCs against approved StorageClasses without needing rights to create new pools or modify the CephCluster CR directly.
+
+### Secure toolbox usage
+Treat toolbox access as a break-glass/admin operation — audit `kubectl exec` access to it, and avoid leaving a toolbox deployment scaled up indefinitely in high-security environments; scale to 0 when not actively troubleshooting.
+
+### Security hardening checklist
+- [ ] `cephx` enabled (default — do not disable)
+- [ ] msgr2 encryption in transit enabled where required
+- [ ] OSD encryption at rest enabled if compliance requires it
+- [ ] RBAC restricts toolbox/Secret access to storage admins only
+- [ ] NetworkPolicy restricts cross-namespace access to Ceph service ports
+- [ ] `reclaimPolicy: Retain` used for StorageClasses backing sensitive production data
+
+---
+
+## 12. Backup, Recovery, and Disaster Recovery
+
+**Why this matters:** Ceph's replication protects against *hardware* failure, not against application-level mistakes (accidental deletion, corruption, ransomware) — conflating replication with backup is one of the most consequential misunderstandings in storage operations.
+
+### What Rook-Ceph protects against and what it does not
+**Protects against:** disk failure, node failure (up to the failure-domain tolerance), transient network partitions.
+**Does not protect against:** accidental `kubectl delete pvc`, application-level data corruption, a bad migration that overwrites good data, or a full-cluster/site disaster (without separate off-cluster backup/replication).
+
+### Snapshots versus backups
+A CSI `VolumeSnapshot` is stored *within the same Ceph cluster* — it protects against accidental in-place data corruption but not against cluster-wide loss. A true backup copies data to an independent system/site.
+
+### Application-consistent backups
+For databases, quiesce or use the application's native backup mechanism (e.g., `pg_dump`/WAL archiving for PostgreSQL) rather than relying solely on a crash-consistent RBD snapshot, unless the application is verified to recover cleanly from crash-consistent state.
+
+### CephBlockPool and CephFS backup strategies
+Combine periodic `VolumeSnapshot` (fast, in-cluster, short-retention) with an external tool (Velero + CSI plugin, or `rbd export`) shipping data off-cluster for actual disaster recovery coverage.
+
+### Object storage replication
+RGW supports multisite replication for `CephObjectStore` to a secondary zone/cluster — the appropriate mechanism for object-storage DR.
+
+### Cluster recovery after node loss
+If within failure-domain tolerance (e.g., 1 node lost out of 3 with `host` failure domain, 3x replication), the cluster self-heals once remaining OSDs absorb the load — no manual data recovery needed, just replace the node/OSDs (Ch. 14).
+
+### Recovery after multiple disk failures
+If failures exceed the pool's tolerance (e.g., 2 hosts lost simultaneously in a 3x/host-domain pool), some PGs may be `inactive`/lost. Recovery depends on whether any surviving replica exists — consult `ceph pg <pgid> query` per affected PG; this is genuinely a data-loss scenario for PGs with zero surviving replicas, and external backups become the only recovery path.
+
+### Disaster-recovery architecture
+For site-level DR, options include RGW multisite (object), rbd-mirror (block, async or snapshot-based mirroring to a secondary cluster), and CephFS mirroring — each requires separate configuration and is not enabled by default.
+
+### Recovery time and recovery point objectives
+RPO for in-cluster snapshots is bounded by snapshot frequency; RPO for cross-site mirroring depends on replication lag (rbd-mirror can be near-synchronous or scheduled). RTO depends on whether you're restoring from a snapshot (fast) or rebuilding from external backup (slower, bounded by backup-system throughput).
+
+### Restore runbooks
+```bash
+# Restore a PVC from a VolumeSnapshot
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: <restored-pvc-name>}
+spec:
+  storageClassName: rook-ceph-block
+  dataSource: {name: <snapshot-name>, kind: VolumeSnapshot, apiGroup: snapshot.storage.k8s.io}
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 20Gi}}
+EOF
+```
+
+### Regular recovery testing
+Schedule periodic restore drills (quarterly minimum for production) — an untested backup/restore path is not a verified recovery capability.
+
+---
+
+## 13. Upgrades and Lifecycle Management
+
+**Why this matters:** Ceph and Rook upgrades are generally safe and rolling, but skipping pre-checks or jumping multiple major versions is a reliable way to turn a routine upgrade into an incident.
+
+### Pre-upgrade checks
+```bash
+ceph status                      # must be HEALTH_OK before starting
+ceph versions                    # confirm current daemon versions match expectations
+kubectl -n rook-ceph get cephcluster -o jsonpath='{.status.ceph.health}'
+```
+**[PRODUCTION WARNING]** Never begin an upgrade while the cluster is in `HEALTH_WARN`/`HEALTH_ERR` — resolve outstanding issues first so you can distinguish upgrade-caused problems from pre-existing ones.
+
+### Rook upgrades
+Upgrade the Rook operator image/Helm chart first (it can manage older Ceph versions during transition), then update the `CephCluster.spec.cephVersion.image` tag to trigger the Ceph daemon upgrade, which the operator rolls out MON-by-MON, then MGR, then OSD-by-OSD.
+```bash
+helm upgrade --namespace rook-ceph rook-ceph rook-release/rook-ceph --version v1.15.1
+```
+
+### Ceph upgrades
+```yaml
+spec:
+  cephVersion:
+    image: quay.io/ceph/ceph:v18.2.5   # bump one patch/minor at a time
+```
+**[VERSION NOTE]** Only sequential major-version upgrades are supported (e.g., Quincy→Reef, not Quincy→Squid directly) — check the official compatibility matrix before planning multi-version jumps.
+
+### Kubernetes compatibility
+Verify the target Rook version's supported Kubernetes range before upgrading K8s itself — an out-of-support combination can break CSI functionality even if Ceph itself is healthy.
+
+### Rollback considerations
+Rook does not support automatic Ceph downgrades — rolling back a Ceph version after daemons have started using new on-disk formats is generally unsupported. Treat the `cephVersion.image` change as a one-way door; test in a non-production cluster first.
+
+### Post-upgrade validation
+```bash
+ceph versions          # confirm all daemons report the new version
+ceph status             # HEALTH_OK, all PGs active+clean
+ceph -w                 # watch for any warnings during the settle period
+```
+
+### Version-skew concerns
+Briefly running mixed MON/OSD versions during a rolling upgrade is expected and supported; leaving the cluster in a mixed-version state for an extended period is not recommended.
+
+### Upgrade checklist
+- [ ] `ceph status` is `HEALTH_OK` before starting
+- [ ] Recent verified backup exists
+- [ ] Upgrade path is sequential (no skipped major versions)
+- [ ] Operator upgraded before `cephVersion.image`
+- [ ] Post-upgrade `ceph versions` confirms full rollout
+- [ ] `ceph status` re-verified `HEALTH_OK` after settle period
+
+---
+
+## 14. Production Runbooks
+
+**Why this matters:** Under incident pressure, a tested step-by-step runbook prevents skipped verification steps that a calm troubleshooting session would normally catch.
+
+### Adding a new OSD
+1. Attach a raw, unformatted disk to the target node.
+2. Add the device to `storage.nodes[].devices` in the `CephCluster` CR (or enable discovery if using `useAllDevices`).
+3. Apply: `kubectl apply -f cluster-prod.yaml`.
+4. Watch provisioning: `kubectl -n rook-ceph logs -l app=rook-ceph-osd-prepare -f`.
+5. Verify: `ceph osd tree` shows the new OSD `up`/`in`; `ceph status` returns to `active+clean` after rebalancing.
+
+### Replacing a failed disk
+1. Confirm failure: `ceph osd status`, `kubectl -n rook-ceph logs <osd-pod>`, host `dmesg`/SMART data.
+2. `ceph osd out <osd-id>` — stop new placement, allow data to migrate off.
+3. Wait for `ceph status` to show `active+clean` (no PGs referencing the failed OSD).
+4. `ceph osd down <osd-id>` then `ceph osd purge <osd-id> --yes-i-really-mean-it` **[DANGEROUS — irreversible, only after step 3 confirms no data at risk]**.
+5. Physically replace the disk; wipe if needed (`wipefs -a`, `sgdisk --zap-all`) **[DANGEROUS]**.
+6. Rook auto-detects the new raw disk and provisions a replacement OSD.
+7. Verify: `ceph osd tree`, `ceph status` `HEALTH_OK`.
+
+### Removing an OSD
+Same as steps 2–4 above, without a subsequent disk replacement (permanent capacity reduction) — confirm remaining capacity is sufficient before starting.
+
+### Draining a node
+1. Verify `ceph status` is `HEALTH_OK`.
+2. `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`.
+3. If `managePodBudgets: true`, the drain will pause automatically if it would violate quorum/redundancy — do not force it through with `--force` on Ceph daemon pods.
+4. Perform maintenance; `kubectl uncordon <node>`.
+5. Verify: `ceph status` `HEALTH_OK`, all daemons rescheduled.
+
+### Rebooting a node safely
+Same as draining — do not simply reboot a storage node without draining/cordoning first, especially a MON node.
+
+### Recovering from a failed monitor
+1. Confirm remaining MONs still hold quorum (`ceph mon stat`).
+2. If the MON pod can be rescheduled normally (PVC/host-path intact), let Rook recreate it — no manual action typically needed.
+3. If the MON's backing storage is genuinely lost, follow Rook's documented MON-recovery procedure to remove the failed MON from the monmap and let the operator create a replacement — do this only while quorum is otherwise healthy.
+4. Verify: `ceph mon stat` shows the expected MON count `in quorum`.
+
+### Responding to a full cluster
+1. Immediately identify the fullest OSDs: `ceph osd df tree`.
+2. If truly out of raw capacity: add OSD capacity immediately (Ch. 14 "Adding a new OSD") — this is the primary fix.
+3. If temporarily uneven: `ceph osd reweight <id> <value>` to shift load off the fullest OSD as a stopgap.
+4. **[DANGEROUS]** Do not raise `mon_osd_full_ratio` as a substitute for adding capacity.
+5. Verify: `ceph df`, `ceph status` clears the full/nearfull warning.
+
+### Restoring a PVC from a snapshot
+See Chapter 12's restore runbook.
+
+### Performing a Rook-Ceph upgrade
+See Chapter 13 in full, plus the checklist at its end.
+
+### Decommissioning a cluster
+1. Confirm all application data has been migrated or is genuinely disposable (verify against backups if not).
+2. Delete application PVCs referencing the cluster's StorageClasses.
+3. Delete `CephBlockPool`/`CephFilesystem`/`CephObjectStore` CRs.
+4. Delete the `CephCluster` CR **[DANGEROUS — irreversible, confirm step 1 first]**.
+5. Clean up `dataDirHostPath` and wipe former OSD disks (`wipefs`/`sgdisk`) before repurposing hardware **[DANGEROUS]**.
+6. Remove the Rook operator deployment/namespace once no clusters remain.
+
+---
+
+## 15. Best Practices and Anti-Patterns
+
+**Why this matters:** Most of Ceph's genuinely hard failure modes are self-inflicted through a small, well-known set of anti-patterns — avoiding them prevents the majority of real-world incidents.
+
+### Production design recommendations
+Use explicit `nodes`/`devices` lists (not `useAllNodes`/`useAllDevices`); dedicate nodes to storage where possible; set `mgr.count: 2` for MGR failover; enable `managePodBudgets`; pin explicit Ceph image tags, never `latest`.
+
+### Common configuration mistakes
+Replica size below 3 in production; failure domain set to `osd` instead of `host`; mixing OS/application workloads on the same disks as OSDs; not separating public/cluster network under heavy recovery load.
+
+### Unsafe commands and procedures
+`ceph osd purge` before confirming `active+clean`; raising `mon_osd_full_ratio` instead of adding capacity; force-creating PGs (`force_create_pg`) as a first response; wiping a disk without triple-checking the device path; deleting a `CephCluster` CR without confirmed backups.
+
+### Capacity thresholds
+Alert at 70–75% (well before the 85% `nearfull_ratio` default) to leave time for procurement/expansion; never plan steady-state usage above ~70% of raw capacity once replication overhead is accounted for.
+
+### Testing recommendations
+Test upgrades in a non-production cluster first; run quarterly restore drills; simulate a single-node failure in a staging cluster to validate your failure-domain assumptions actually hold.
+
+### Operational maturity checklist
+- [ ] Explicit device/node lists, no wildcard claiming
+- [ ] Alerting wired to Prometheus/Grafana with the alerts in Ch. 8
+- [ ] Backup/restore path tested, not just configured
+- [ ] Upgrade runbook tested in non-production
+- [ ] On-call runbooks (Ch. 14) accessible during incidents, not just in a wiki nobody's read
+
+---
+
+## 16. Reference Material
+
+### Glossary of Ceph and Rook terms
+- **CRUSH:** Controlled Replication Under Scalable Hashing — Ceph's data-placement algorithm.
+- **PG:** Placement Group, a shard of a pool.
+- **BlueStore:** Ceph's native OSD storage backend.
+- **RADOS:** Reliable Autonomic Distributed Object Store — the underlying object store all of RBD/CephFS/RGW are built on.
+- **OSD:** Object Storage Daemon, one per disk.
+- **CephX:** Ceph's native authentication protocol.
+- **CRD:** Custom Resource Definition — how Rook exposes Ceph concepts to Kubernetes.
+
+### Command reference
+See "Top 20 Commands" section below for the highest-value subset.
+
+### Kubernetes resource reference
+`CephCluster`, `CephBlockPool`, `CephFilesystem`, `CephObjectStore`, `CephObjectStoreUser`, `StorageClass`, `VolumeSnapshotClass`, `ObjectBucketClaim`.
+
+### Example production-oriented YAML files
+See Chapters 4 and 5 for complete, annotated production examples of `CephCluster`, `CephBlockPool`, and both StorageClass types.
+
+### Pre-deployment checklist
+- [ ] Failure-domain design decided (Ch. 3) — cannot be changed cheaply later
+- [ ] Dedicated raw disks identified and wiped clean
+- [ ] NTP synchronized across all nodes
+- [ ] Network (MTU, public/cluster separation) validated
+- [ ] Resource requests/limits sized per Ch. 3 table
+
+### Daily, weekly, and monthly operations checklists
+**Daily:** `ceph status`, `ceph df`, alert review.
+**Weekly:** `ceph osd df tree` for utilization skew, scrub-completion review.
+**Monthly:** capacity trend vs growth plan, review pending Rook/Ceph version updates.
+
+### Incident-response checklist
+- [ ] Run `ceph status` and `ceph health detail` first, always
+- [ ] Identify: capacity, PG-state, daemon-down, or network issue (Ch. 9 decision tree)
+- [ ] Check for an existing runbook (Ch. 14) before improvising
+- [ ] Avoid any `[DANGEROUS]`-flagged command until root cause is confirmed
+- [ ] Verify full recovery (`HEALTH_OK`, `active+clean`) before closing the incident
+
+### Useful documentation references
+Official Rook documentation (rook.io/docs), official Ceph documentation (docs.ceph.com), and the Rook GitHub release notes for version-specific upgrade guidance.
+
+---
+
+## 17. Quick-Start Guide (One Page)
+
+```bash
+# 1. Install operator (pin a real release tag, not main)
+git clone --single-branch --branch v1.15.0 https://github.com/rook/rook.git
+cd rook/deploy/examples
+kubectl create -f crds.yaml -f common.yaml -f operator.yaml
+
+# 2. Create cluster (edit node/device names first!)
+kubectl create -f cluster.yaml
+
+# 3. Deploy toolbox and verify
+kubectl create -f toolbox.yaml
+kubectl -n rook-ceph exec -it deploy/rook-ceph-tools -- ceph status
+
+# 4. Create a block pool + StorageClass
+kubectl create -f blockpool-prod.yaml -f storageclass-rbd.yaml
+
+# 5. Test with a PVC
+kubectl apply -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: test-pvc}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: rook-ceph-block
+  resources: {requests: {storage: 1Gi}}
+EOF
+kubectl get pvc test-pvc   # should show Bound
+```
+
+---
+
+## 18. Production-Readiness Checklist
+
+- [ ] ≥3 dedicated storage nodes, failure domain = `host` (or higher) explicitly set
+- [ ] Explicit `nodes`/`devices` lists — no `useAllNodes`/`useAllDevices`
+- [ ] `mon.count: 3` (or 5), spread across distinct hosts/failure domains
+- [ ] `mgr.count: 2` for failover
+- [ ] Ceph image tag pinned, never `latest`
+- [ ] `disruptionManagement.managePodBudgets: true`
+- [ ] Prometheus/Grafana monitoring wired up with alerts from Ch. 8
+- [ ] Backup strategy beyond in-cluster snapshots (Ch. 12), tested via restore drill
+- [ ] Encryption in transit/at rest configured per your compliance requirements
+- [ ] Capacity headroom: steady-state usage target ≤70% of raw
+- [ ] Upgrade and incident runbooks (Ch. 13, 14) reviewed by the on-call team
+
+---
+
+## 19. Troubleshooting Cheat Sheet
+
+| Symptom | First command | Likely chapter |
+|---|---|---|
+| Any health issue | `ceph health detail` | Ch. 9 |
+| OSD down | `ceph osd status` + pod logs | Ch. 9 |
+| Cluster full/near-full | `ceph osd df tree` | Ch. 9, 14 |
+| Slow ops | `ceph health detail`, `ceph osd perf` | Ch. 9, 10 |
+| PG not active+clean | `ceph pg dump_stuck` | Ch. 9 |
+| MON quorum lost | `ceph mon stat` | Ch. 9, 14 |
+| PVC stuck Pending | `kubectl describe pvc` | Ch. 9 |
+| Pod stuck mounting | `kubectl describe pod`, CSI node-plugin logs | Ch. 9 |
+| CephFS mount fails | `ceph fs status` | Ch. 9 |
+| RGW 403/unreachable | `kubectl get cephobjectstore`, RGW pod status | Ch. 9 |
+
+---
+
+## 20. Top 20 Commands
+
+1. `ceph status` — top-level cluster health summary
+2. `ceph health detail` — expanded reason codes for WARN/ERR
+3. `ceph -w` — live event tail
+4. `ceph df` — pool capacity usage
+5. `ceph osd df tree` — per-OSD utilization + CRUSH hierarchy
+6. `ceph osd status` — OSD up/in state
+7. `ceph osd tree` — CRUSH tree view
+8. `ceph mon stat` — MON quorum status
+9. `ceph mgr stat` — active/standby MGR status
+10. `ceph pg dump_stuck` — stuck PG list
+11. `ceph pg <pgid> query` — detailed single-PG state
+12. `ceph osd perf` — per-OSD latency
+13. `ceph osd out <id>` — stop new placement to an OSD (safe, reversible)
+14. `ceph osd purge <id> --yes-i-really-mean-it` — **[DANGEROUS]** permanent OSD removal
+15. `ceph fs status` — CephFS/MDS state
+16. `ceph versions` — daemon version report (pre/post-upgrade check)
+17. `rados bench -p <pool> 60 write --no-cleanup` — write benchmark
+18. `kubectl -n rook-ceph get cephcluster` — Rook's cluster phase/health view
+19. `kubectl -n rook-ceph logs -l app=rook-ceph-operator` — operator reconciliation logs
+20. `kubectl -n rook-ceph exec -it deploy/rook-ceph-tools -- bash` — enter the toolbox for any `ceph` command above
